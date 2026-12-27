@@ -53,5 +53,5 @@ python scripts/check_harness.py
 
 - 이슈 제목: `[NNNN-TYPE] 요약` (`PLAN`·`FEAT`·`FIX`·`INFRA`·`DOCS`)
 - 작업 브랜치: `task/P{세션}-{태스크순번}-{DEVICE}` (예: `task/P01-01-JKWS`) → 태스크 PR `[NNNN-NN] 요약` → `dev`
-- 승급 PR: `[NNNN-승급] dev→stg …`, `stg → main`은 계획 종료 시 보스 승인 후에만
+- 승급 PR: `[NNNN-승급] dev→stg …` (**자율 처리**, 보스 승인 불필요), `stg → main`은 계획 종료 시 보스 승인 후에만
 - 규칙 전문: [03.브랜치_및_배포관리정책.md](docs/01.정책/01.결정/03.브랜치_및_배포관리정책.md)
