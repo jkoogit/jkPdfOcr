@@ -1,7 +1,7 @@
 ---
 status: draft
 title: jkPdfOcr 프로젝트 현황 (SSOT)
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # jkPdfOcr 프로젝트 현황 — SSOT
@@ -12,7 +12,8 @@ updated: 2026-12-30
 ## 1. 현재 단계
 
 - **P01-02-07 Tesseract 5 + OCRmyPDF 검증(TC10) 완료 + 승급 (2026-12-30)** — 인식률 **76.85%**(jkub 57.29% 대비 +19.6%p, 목표 90%+ 미달) + 속도 **2.1초/면**(easyocr 대비 ~40배). **OCRmyPDF 텍스트레이어 한글 공백 결함 발견**(업스트림 #1798) → 최종 파이프라인은 **Tesseract raw + 자체 reportlab/pypdf 조립** 권고. 보고서(PR #17) + **dev→stg 승급(PR #18, stg=6762e99)**.
-- **다음 태스크(P01-02-08~)**: 핸드폰 촬영 이미지(472쪽) → Tesseract OCR → 자체 조립 → **Searchable PDF** 파이프라인 구축 + 인식률 90%+ 보강 실험.
+- **P01-02-08 · P01-02-09 TC11 통합 검증 및 472면 `_byImg.pdf` 완주 (2026-12-31)** — 12면 골드셋(7,869자)에서 **`PepperOCR-VL`(Q4_K_M) CER_raw 7.56%(micro 6.51% · 3.31초/면 · 10/12면 1위)** 확정, 472면 전권 완주(38.9분, 중앙값 유사도 0.896), 환각 가드(순백 4면·폭주 `pg_089` 오탐 0) 검증 완료. **`OCRia-nano` CPU BBox(≥0.7 매칭 91.0%) + Gutter 2단 감지 + v2 역매핑 + Tz 스케일 + baseline 0.28**로 **`그냥Postgres_vnxㅁ_byImg.pdf`(795.44 MB, 472면) `ALL PASS` 및 `req_done\261231\` 이동 완료**.
+- **다음 태스크(P01-02-10)**: 3줄 정규화(`html.unescape`·`\_`→`_`·`*` 보존) · 짧은 고아 줄(`니다.`) 보정 · `nightly_batch.py` + 하드 로직 안전장치 3종 + 3건 보고서(상세·세미나·결과보고).
 
 ## 2. 활성 태스크
 
@@ -24,6 +25,9 @@ updated: 2026-12-30
 | P01-02-05 최종 인식률 테스트 | - | (로컬) | **완료** (2026-12-30) | 선행: P01-02-04 / 후속: 다음 세션 Searchable PDF | TC8(30p) + TC9(472p) 인식률·속도 측정 | 보스 |
 | P01-02-06 FREngine 재사용 검증 | - | `task/P01-02-04-quality-verify-JKWS` | **완료** (2026-12-30) | 선행: P01-02-05 (CZUR 발견) / 후속: 보스 TC10 결정 | CZUR 내장 FREngine 호출 검증 + 판정 + 잔재 정리 | 보스 |
 | P01-02-07 Tesseract 5 검증 (TC10) | - | `task/P01-02-07-tesseract-verify-JKWS` | **완료** (2026-12-30) | 선행: P01-02-06 (FREngine 종료) / 후속: Searchable PDF 파이프라인 | Tesseract 5 + OCRmyPDF 30면 인식률·속도·출력형식 검증 | 보스 |
+| P01-02-08 TC11 엔진 비교·472면 완주 | #1 | `task/P01-02-08-09-tc11-summary` | **완료** (2026-12-31) | 선행: P01-02-07 / 후속: P01-02-09 | 12면 골드셋 6종 비교 + PepperOCR-VL 472면 + 환각 가드 실증 | 보스 |
+| P01-02-09 BBox A/B·v2 `_byImg.pdf` 완주 | #1 | `task/P01-02-08-09-tc11-summary` | **완료** (2026-12-31) | 선행: P01-02-08 / 후속: P01-02-10 | OCRia-nano BBox + v2 역매핑 + 472면 PDF `ALL PASS` + Foxit 시각 검증 | 보스 |
+| P01-02-10 배치 자동화·정규화·3건 보고서 | #1 | (예정) | **대기** | 선행: P01-02-09 | 3줄 정규화·고아 줄·`nightly_batch.py`·안전장치 3종·보고서 3건 | 보스 |
 
 ## 3. 완료된 태스크
 
@@ -38,6 +42,8 @@ updated: 2026-12-30
 | P01-02-05 최종 인식률 테스트 | TC8(30p) + TC9(472p) + 동시성 분석 + CZUR 발견 | 로컬 완료 (2026-12-30) | 결과 폴더: `D:\dev\resource\pdf-ocr\res_ocr_czur\` |
 | P01-02-06 FREngine 재사용 검증 | CZUR 내장 ABBYY FREngine 12.5 호출 검증 8단계 | **운영 실패 판정** — 초기화 성공, COM 인터페이스 차단 | [검증 보고서](/docs/05.학습/03.실험/261230_FREngine_검증_테스트보고서.md) |
 | P01-02-07 Tesseract 5 검증 (TC10) | Tesseract 5.5.6+OCRmyPDF 30면 검증 | **인식률 76.85%**(+19.6%p) + 2.1초/면 + **한글 공백 결함 발견** → 자체 조립 권고 | [TC10 검증 보고서](/docs/05.학습/03.실험/261230_Tesseract_OCRmyPDF_검증_테스트보고서.md) |
+| P01-02-08 TC11 엔진 비교·472면 완주 | 12면 골드셋(7,869자) 6종 + PepperOCR-VL 472면 + 환각 가드 | **CER_raw 7.56%**(micro 6.51%) · 472면 38.9분(유사도 0.896) · 오탐 0 가드 | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) |
+| P01-02-09 BBox A/B·v2 `_byImg.pdf` 완주 | OCRia-nano BBox + Gutter 2단 + v2 역매핑 + Tz + baseline 0.28 | **795.44 MB · 472면 `ALL PASS`** · Foxit 검증 · `req_done\261231\` 이동 | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) |
 
 ## 4. 확정된 다음 작업 대상 (세분화 계획 — 보스 지시: 대형 작업 분할)
 
@@ -88,3 +94,5 @@ updated: 2026-12-30
 | 2026-12-30 | P01 | P01-02-06 | 보스 | dev→stg 승급(PR #16, stg=a78fc4b) — P01-02-04~06 반영 | OpenCode | Qwen4-35B | - | 태스크승급 |
 | 2026-12-30 | P01 | P01-02-07 | 보스 | TC10 Tesseract 5+OCRmyPDF 검증: 인식률 76.85% + 한글 공백 결함 발견 + 자체 조립 권고 | OpenCode | Qwen4-35B | [TC10 검증 보고서](/docs/05.학습/03.실험/261230_Tesseract_OCRmyPDF_검증_테스트보고서.md) | [0001-10] |
 | 2026-12-30 | P01 | P01-02-07 | 보스 | dev→stg 승급(PR #18, stg=6762e99) — P01-02-07 반영 | OpenCode | Qwen4-35B | - | 태스크승급 |
+| 2026-12-31 | P01 | P01-02-08 | 보스 | TC11 12면 골드셋 6종 비교 + PepperOCR-VL 472면 완주 + 환각 가드 실증(오탐 0) | OpenCode/Pickle | Qwen4-35B | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) | 세션정리 |
+| 2026-12-31 | P01 | P01-02-09 | 보스 | BBox A/B + Gutter 2단 + v2 역매핑 + 472면 `_byImg.pdf`(795MB) `ALL PASS` + `req_done\261231\` 이동 | OpenCode/Pickle | Qwen4-35B | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) | 세션정리 |
