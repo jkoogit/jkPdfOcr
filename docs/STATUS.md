@@ -1,7 +1,7 @@
 ---
 status: draft
 title: jkPdfOcr 프로젝트 현황 (SSOT)
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # jkPdfOcr 프로젝트 현황 — SSOT
@@ -11,8 +11,8 @@ updated: 2026-12-30
 
 ## 1. 현재 단계
 
-- **P01-02-07 Tesseract 5 + OCRmyPDF 검증(TC10) 완료 + 승급 (2026-12-30)** — 인식률 **76.85%**(jkub 57.29% 대비 +19.6%p, 목표 90%+ 미달) + 속도 **2.1초/면**(easyocr 대비 ~40배). **OCRmyPDF 텍스트레이어 한글 공백 결함 발견**(업스트림 #1798) → 최종 파이프라인은 **Tesseract raw + 자체 reportlab/pypdf 조립** 권고. 보고서(PR #17) + **dev→stg 승급(PR #18, stg=6762e99)**.
-- **다음 태스크(P01-02-08~)**: 핸드폰 촬영 이미지(472쪽) → Tesseract OCR → 자체 조립 → **Searchable PDF** 파이프라인 구축 + 인식률 90%+ 보강 실험.
+- **P01-02-08 인식률 90%+ 달성 — PepperOCR-VL (VLM OCR) 검증(TC11) 완료 (2026-12-31)** — 보스 구축 **PepperOCR-VL**(로컬 VLM OCR, llama-server CPU) goldset12 정확도 **92.4%**(CER 7.56%) — Tesseract 63.4% 대비 +29%p, **목표 90%+ 달성**. QA가드(환각·폭주·2단보정) 오탐 0 + **472면 Searchable PDF 빌드**(OCRmyPDF 배제·자체 조립). 보고서 + PR + 승급 진행.
+- **다음 태스크(P01-02-09~)**: 472면 전체 **프로덕션 파이프라인화**(전처리→PepperOCR-VL→가드→OCRia BBox→자체 조립, 체크포인트·재개) + 복잡면(트리도식·스크린샷·표지) 보정.
 
 ## 2. 활성 태스크
 
@@ -24,6 +24,7 @@ updated: 2026-12-30
 | P01-02-05 최종 인식률 테스트 | - | (로컬) | **완료** (2026-12-30) | 선행: P01-02-04 / 후속: 다음 세션 Searchable PDF | TC8(30p) + TC9(472p) 인식률·속도 측정 | 보스 |
 | P01-02-06 FREngine 재사용 검증 | - | `task/P01-02-04-quality-verify-JKWS` | **완료** (2026-12-30) | 선행: P01-02-05 (CZUR 발견) / 후속: 보스 TC10 결정 | CZUR 내장 FREngine 호출 검증 + 판정 + 잔재 정리 | 보스 |
 | P01-02-07 Tesseract 5 검증 (TC10) | - | `task/P01-02-07-tesseract-verify-JKWS` | **완료** (2026-12-30) | 선행: P01-02-06 (FREngine 종료) / 후속: Searchable PDF 파이프라인 | Tesseract 5 + OCRmyPDF 30면 인식률·속도·출력형식 검증 | 보스 |
+| P01-02-08 인식률 90%+ 보강 (TC11) | #1 | `task/P01-02-08-accuracy-boost-JKWS` | **완료** (2026-12-31) | 선행: P01-02-07 (Tesseract 76.85%, 90%+ 구조적 한계) / 후속: 프로덕션 파이프라인화(P01-02-09~) | 보강 레버 실측 → **PepperOCR-VL(VLM) 92.4% 달성** + Searchable PDF 빌드 | 보스 |
 
 ## 3. 완료된 태스크
 
@@ -38,6 +39,7 @@ updated: 2026-12-30
 | P01-02-05 최종 인식률 테스트 | TC8(30p) + TC9(472p) + 동시성 분석 + CZUR 발견 | 로컬 완료 (2026-12-30) | 결과 폴더: `D:\dev\resource\pdf-ocr\res_ocr_czur\` |
 | P01-02-06 FREngine 재사용 검증 | CZUR 내장 ABBYY FREngine 12.5 호출 검증 8단계 | **운영 실패 판정** — 초기화 성공, COM 인터페이스 차단 | [검증 보고서](/docs/05.학습/03.실험/261230_FREngine_검증_테스트보고서.md) |
 | P01-02-07 Tesseract 5 검증 (TC10) | Tesseract 5.5.6+OCRmyPDF 30면 검증 | **인식률 76.85%**(+19.6%p) + 2.1초/면 + **한글 공백 결함 발견** → 자체 조립 권고 | [TC10 검증 보고서](/docs/05.학습/03.실험/261230_Tesseract_OCRmyPDF_검증_테스트보고서.md) |
+| P01-02-08 인식률 90%+ 보강 (TC11) | PepperOCR-VL(VLM OCR) goldset12·full472·BBox·조립·QA 검증 | **정확도 92.4% 달성**(90%+ 목표) + QA가드 오탐 0 + **472면 Searchable PDF 빌드** | [TC11 검증 보고서](/docs/05.학습/03.실험/261231_TC11_VLM_OCR_검증_테스트보고서.md) |
 
 ## 4. 확정된 다음 작업 대상 (세분화 계획 — 보스 지시: 대형 작업 분할)
 
@@ -47,8 +49,8 @@ updated: 2026-12-30
 - ~~**P01-02-05** 최종 인식률 테스트~~ — **완료** (2026-12-30): TC8+TC9 + 동시성 분석 + CZUR 발견
 - ~~**P01-02-06** FREngine 재사용 검증~~ — **완료** (2026-12-30): 운영 실패 판정 + 잔재 정리 + 보고서 ([검증 보고서](/docs/05.학습/03.실험/261230_FREngine_검증_테스트보고서.md))
 - ~~**P01-02-07** Tesseract 5 검증 (TC10)~~ — **완료** (2026-12-30): 인식률 76.85% + 한글 공백 결함 발견 + 자체 조립 권고 ([TC10 검증 보고서](/docs/05.학습/03.실험/261230_Tesseract_OCRmyPDF_검증_테스트보고서.md))
-- **다음 결정 (보스)**: **Searchable PDF 파이프라인 구축(P01-02-08~)** 진행 — Tesseract raw + 자체 reportlab/pypdf 조립, 인식률 90%+ 보강 실험 여부
-- **다음 세션 (P01-02-08~)**: 핸드폰 촬영 이미지(472쪽) → Tesseract OCR → 자체 조립 → **Searchable PDF** 생성 파이프라인 구축
+- ~~**P01-02-08** 인식률 90%+ 보강 (TC11)~~ — **완료** (2026-12-31): **PepperOCR-VL(VLM OCR) 정확도 92.4% 달성** + QA가드 + 472면 Searchable PDF 빌드 ([TC11 검증 보고서](/docs/05.학습/03.실험/261231_TC11_VLM_OCR_검증_테스트보고서.md))
+- **다음 태스크 (P01-02-09~)**: 472면 전체 **프로덕션 파이프라인화**(전처리→PepperOCR-VL→가드→OCRia BBox→자체 조립, 체크포인트·재개) + 복잡면(트리도식·스크린샷·표지) 보정 + 속도 최적화
 - **P01-03-01** PRD: 9대 기능 → 요건 매핑 / **P01-03-02** 출판 용어 → 코드 마스터
 - **P01-04-01** 아키텍처 (파이프라인·폴더 라이프사이클·**처리량 전략**) / **P01-04-02** 데이터 모델 DDL(8테이블) / **P01-04-03** API 계약 (엔진 어댑터·로모·내부)
 
@@ -72,6 +74,7 @@ updated: 2026-12-30
 - 📊 **최종 인식률 테스트 (P01-02-05, 2026-12-30)**: ① **TC8(30p)**: JKWS CPU OCR 5.63% / +로모 43.34% / jkub OCR **57.29%** / +로모 51.31% ② **TC9(472p)**: jkub OCR 전체 완료, 평균 79.8초/페이지, 총 ~10.5시간 ③ **동시성 분석**: 로모(basalt)가 GPU 90%+VRAM 점유 → OCR은 CPU 모드만 현실적 ④ **로모 보정 역효과**: jkub OCR 보정 시 인식률 감소(57.29%→51.31%) — 프롬프트 최적화 필요 ⑤ **CZUR 스캐너 발견**: "Searchable PDF" 내보내기 옵션 → 원본 이미지 + 텍스트 레이어가 최종 목표 — 결과 폴더: `D:\dev\resource\pdf-ocr\res_ocr_czur\`
 - 🔬 **FREngine 재사용 검증 (P01-02-06, 2026-12-30)**: CZUR 내장 **ABBYY FREngine 12.5** 호출 검증 — ① 32비트 P/Invoke `InitializeEngine` **성공(S_OK, 빈 문자열 라이선스)** ② 그러나 COM 인터페이스(IEngine) 호출 경로 전부 차단: interop 어셈블리 .NET Standard facade 미스매치 / IID 추출 4종 실패 / IDispatch는 지원하나 TypeLib 미등록(0x8002801D) ③ ABBYY Licensing Service 미실행 실사 ④ **운영 실패 판정·종료** — 잔재 정리 완료(tools/ 33개 삭제, 코드·결과 보고서에 보존) ⑤ 후속: **Tesseract 5 + OCRmyPDF(TC10)** 기대치 60~80%(90%+ 미달 전망), 472면 ~30~60분 — [검증 보고서](/docs/05.학습/03.실험/261230_FREngine_검증_테스트보고서.md)
 - 🤖 **Tesseract 5 검증 (P01-02-07, TC10, 2026-12-30)**: Tesseract 5.5.6+OCRmyPDF 17.16.1 30면 검증 — ① **인식률 76.85%**(E1 메트릭, jkub 57.29% 대비 **+19.6%p**, 목표 90%+ 미달) ② **속도 2.1초/면**(easyocr ~80초 대비 **~40배**, 472면 ~17분) ③ 전처리(OpenCV CLAHE/이진화) 효과 미미(77.42%/75.64%) ④ **OCRmyPDF 텍스트레이어 한글 공백 결함 발견**(fpdf2 공백 억제 25.72% / sandwich 과분할 52.58%, 업스트림 [#1798](https://github.com/ocrmypdf/OCRmyPDF/issues/1798)) ⑤ **권고: Tesseract raw + 자체 reportlab/pypdf 조립**(OCRmyPDF 한글 결함 회피) — [TC10 검증 보고서](/docs/05.학습/03.실험/261230_Tesseract_OCRmyPDF_검증_테스트보고서.md)
+- 🎯 **인식률 90%+ 보강 (P01-02-08, TC11, 2026-12-31)**: 보스 구축 **PepperOCR-VL**(로컬 VLM OCR, `PepperOCR-VL.Q4_K_M.gguf`+mmproj, llama-server CPU) 검증 — ① **goldset12 정확도 92.4%**(CER 7.56%) — Tesseract 63.4% 대비 +29%p, **목표 90%+ 달성** ② 엔진 순위: Pepper 92.4% > TC9-jkub 79.1% > CZUR 70.4% > Tesseract 63.4% > OCRIA-nano 62.0% > RapidOCR 54.1% ③ **QA가드 검증**(환각 가드: 순백면 4/오탐 0 · 폭주 가드: 길이비율>3 · 2단 열순서 보정: 매칭률 53→93%) ④ **BBox 권고: OCRia-nano**(매칭률 91% ≥0.7, Tesseract 대비 압도) ⑤ **472면 Searchable PDF 빌드 완료**(OCRmyPDF 배제 + 자체 reportlab/pypdf 조립) ⑥ 최종 권고: **PepperOCR-VL + OCRia-nano + 자체 조립** — [TC11 검증 보고서](/docs/05.학습/03.실험/261231_TC11_VLM_OCR_검증_테스트보고서.md)
 
 | 일자 | 세션 | 태스크 | 작업자 | 작업내용 | 생성에이전트 | 모델 | 참고문서 | 비고 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -88,3 +91,4 @@ updated: 2026-12-30
 | 2026-12-30 | P01 | P01-02-06 | 보스 | dev→stg 승급(PR #16, stg=a78fc4b) — P01-02-04~06 반영 | OpenCode | Qwen4-35B | - | 태스크승급 |
 | 2026-12-30 | P01 | P01-02-07 | 보스 | TC10 Tesseract 5+OCRmyPDF 검증: 인식률 76.85% + 한글 공백 결함 발견 + 자체 조립 권고 | OpenCode | Qwen4-35B | [TC10 검증 보고서](/docs/05.학습/03.실험/261230_Tesseract_OCRmyPDF_검증_테스트보고서.md) | [0001-10] |
 | 2026-12-30 | P01 | P01-02-07 | 보스 | dev→stg 승급(PR #18, stg=6762e99) — P01-02-07 반영 | OpenCode | Qwen4-35B | - | 태스크승급 |
+| 2026-12-31 | P01 | P01-02-08 | 보스 | TC11 PepperOCR-VL(VLM OCR) 검증: 정확도 92.4% 달성(90%+ 목표) + QA가드 + 472면 Searchable PDF | OpenCode | Qwen4-35B | [TC11 검증 보고서](/docs/05.학습/03.실험/261231_TC11_VLM_OCR_검증_테스트보고서.md) | [0001-11] |
