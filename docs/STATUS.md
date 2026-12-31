@@ -96,3 +96,5 @@ updated: 2026-12-31
 | 2026-12-30 | P01 | P01-02-07 | 보스 | dev→stg 승급(PR #18, stg=6762e99) — P01-02-07 반영 | OpenCode | Qwen4-35B | - | 태스크승급 |
 | 2026-12-31 | P01 | P01-02-08 | 보스 | TC11 12면 골드셋 6종 비교 + PepperOCR-VL 472면 완주 + 환각 가드 실증(오탐 0) | OpenCode/Pickle | Qwen4-35B | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) | 세션정리 |
 | 2026-12-31 | P01 | P01-02-09 | 보스 | BBox A/B + Gutter 2단 + v2 역매핑 + 472면 `_byImg.pdf`(795MB) `ALL PASS` + `req_done\261231\` 이동 | OpenCode/Pickle | Qwen4-35B | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) | 세션정리 |
+| 2026-12-31 | P01 | P01-02-08~09 | 보스 | dev→stg 승급(PR #22, stg=0675e6b7) — TC11 P01-02-08·09 반영 | Pickle | Qwen4-35B | - | 태스크승급 |
+| 2026-12-31 | P01 | P01-02-08~09 | 보스 | P01 세션 3단계 회고: TC11 VLM OCR·Searchable PDF·피클 6세션 통합 (Keep/Problem/Try) | OpenCode | Qwen4-35B | [세션3단계 회고](/docs/03.개발/06.회고/261231_회고-P01_세션3단계_TC11-VLM-OCR-SearchablePDF-피클통합.md) | 세션정리 |
