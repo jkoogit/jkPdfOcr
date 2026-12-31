@@ -2,9 +2,9 @@
 """scripts/check_harness.py 규칙 7(`check_cjk`) 단위 테스트 (Python 표준 unittest).
 
 임시 디렉터리(tempfile.TemporaryDirectory)에 최소 문서 트리를 만들고 검증한다:
-정상 한글 통과, `한글(한자)` 설명 패턴 허용, 코드 펜스·인라인 코드 제외,
-본문 한자·일본어 가나·태국어·데바나가리 차단, 그리고 한글·영문과 섞인
-괄호 끝 CJK 혼입 차단(llok S12 허점 보완).
+정상 한글 통과, 코드 펜스 블록·인라인 백틱 허용, 그 외 모든 CJK(한자·히라가나·
+가타카나·태국어·데바나가리) 차단, 백틱 없는 괄호 주석 CJK 차단
+(P01-02-12 통일 룰셋 — 괄호 예외 폐지).
 
 실행:
   python scripts/test_check_cjk.py
@@ -24,7 +24,7 @@ import check_harness  # noqa: E402
 HISTORY_TABLE = (
     "| 일자 | 세션 | 태스크 | 작업자 | 작업내용 | 생성에이전트 | 모델 | 참고문서 | 비고 |\n"
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
-    "| 2026-12-31 | P01 | P01-02-11 | 보스 | 테스트 작업 | OpenCode | Qwen4-35B | - | [0027-01] |\n"
+    "| 2026-12-31 | P01 | P01-02-12 | 보스 | 테스트 작업 | OpenCode | Qwen4-35B | - | [0028-01] |\n"
 )
 
 
@@ -75,7 +75,7 @@ class CjkFixtureTestCase(unittest.TestCase):
 
 
 class TestRule7CjkContamination(CjkFixtureTestCase):
-    """규칙 7: CJK(한자·일본어·태국어·데바나가리 등) 혼입 검사."""
+    """규칙 7: CJK(한자·일본어·태국어·데바나가리 등) 혼입 검사 — 통일 룰셋."""
 
     def test_clean_korean_doc_has_no_cjk_errors(self):
         # 정상 한글 — CJK 혼입 오류 없고 전체 규칙도 통과해야 한다.
@@ -84,28 +84,16 @@ class TestRule7CjkContamination(CjkFixtureTestCase):
         self.assertEqual(self.cjk_errors(errors), [])
         self.assertEqual(errors, [])
 
-    def test_hangul_cjk_paren_pattern_is_allowed(self):
-        # `한글(漢字)` 설명 패턴 — 괄호 안에 CJK 문자만 있는 경우 허용.
-        self.write_prd("자체 점검(自检)은 핵심 개념이고 확인(自己確認)도 같은 뜻이다.")
+    def test_inline_backtick_cjk_is_allowed(self):
+        # 인라인 백틱(`...`) 구간 — 허용(통일 룰셋의 유일한 면제 수단).
+        self.write_prd("용어 `自检`는 중국어 표현이고 `过程`도 같다.")
         checked, extra, errors = self.run_checks()
         self.assertEqual(self.cjk_errors(errors), [])
         self.assertEqual(errors, [])
 
-    def test_hangul_cjk_paren_with_space_and_middle_dot_is_allowed(self):
-        # 괄호 안 공백·가운뎃점(·) 혼합도 허용 패턴이다.
-        self.write_prd("용어 정리: 점검(自 身·確認)은 같은 의미이다.")
-        checked, extra, errors = self.run_checks()
-        self.assertEqual(self.cjk_errors(errors), [])
-
     def test_cjk_in_code_fence_is_ignored(self):
         # 코드블록 내 한자 — 무시.
         self.write_prd("코드 예시:\n\n```text\n过程中\n```\n")
-        checked, extra, errors = self.run_checks()
-        self.assertEqual(self.cjk_errors(errors), [])
-
-    def test_cjk_in_inline_code_is_ignored(self):
-        # 인라인 코드 내 한자 — 무시.
-        self.write_prd("인라인 `过程中` 코드는 무시한다.")
         checked, extra, errors = self.run_checks()
         self.assertEqual(self.cjk_errors(errors), [])
 
@@ -115,6 +103,27 @@ class TestRule7CjkContamination(CjkFixtureTestCase):
         checked, extra, errors = self.run_checks()
         self.assert_error_contains(errors, "CJK 혼입")
         self.assert_error_contains(errors, "过程")
+
+    def test_hangul_cjk_paren_without_backtick_is_blocked(self):
+        # P01-02-12 통일 룰셋: 백틱 없는 괄호 주석 CJK — 차단(괄호 예외 폐지).
+        self.write_prd("자체 점검(自检)은 핵심 개념이다.")
+        checked, extra, errors = self.run_checks()
+        self.assert_error_contains(errors, "CJK 혼입")
+        self.assert_error_contains(errors, "自")
+
+    def test_hangul_cjk_paren_with_mixed_content_is_blocked(self):
+        # 한글·영문과 섞인 괄호 끝 CJK 혼입 — 차단.
+        self.write_prd("확인(설치済み) 같은 혼입은 차단한다.")
+        checked, extra, errors = self.run_checks()
+        self.assert_error_contains(errors, "CJK 혼입")
+        self.assert_error_contains(errors, "済")
+
+    def test_paren_end_mixed_cjk_agp_example_is_blocked(self):
+        # 이전 작업(S12 허점)의 예시 케이스 — 통일 룰셋에서도 차단 유지.
+        self.write_prd("확인(AGP 최소·로컬 설치済み) 같은 혼입은 차단한다.")
+        checked, extra, errors = self.run_checks()
+        self.assert_error_contains(errors, "CJK 혼입")
+        self.assert_error_contains(errors, "済")
 
     def test_japanese_hiragana_is_blocked(self):
         # 일본어 히라가나 — 차단.
@@ -140,14 +149,6 @@ class TestRule7CjkContamination(CjkFixtureTestCase):
         checked, extra, errors = self.run_checks()
         self.assert_error_contains(errors, "CJK 혼입")
 
-    def test_paren_end_mixed_cjk_is_blocked(self):
-        # S12 허점 보완: 한글·영문과 섞인 괄호 끝 CJK 혼입 — 차단.
-        # (llok 기존 허용 패턴은 괄호 안 어딘가에 CJK만 있으면 허용해 놓쳤음)
-        self.write_prd("확인(AGP 최소·로컬 설치済み) 같은 혼입은 차단한다.")
-        checked, extra, errors = self.run_checks()
-        self.assert_error_contains(errors, "CJK 혼입")
-        self.assert_error_contains(errors, "済")
-
     def test_cjk_without_hangul_explanation_is_blocked(self):
         # 한글 설명 없이 CJK만 있는 경우 — 차단.
         self.write_prd("自检(自己確認)는 중국어 표현이다.")
@@ -167,14 +168,15 @@ class TestRule7CjkContamination(CjkFixtureTestCase):
         self.assertEqual(len(self.cjk_errors(errors)), 1)
 
     def test_error_message_format(self):
-        # 오류 문구 형식: "CJK 혼입: '<문자>' (주변: '<컨텍스트>') — ..."
+        # 오류 문구 형식:
+        # "CJK 혼입: '<문자>' (주변: '<컨텍스트>') — 코드블록·인라인 백틱(`...`) 외 사용 금지"
         self.write_prd("본문에 过程이 있다.")
         checked, extra, errors = self.run_checks()
         cjk = self.cjk_errors(errors)
         self.assertEqual(len(cjk), 1)
         self.assert_error_contains(cjk, "01-prd.md:")
         self.assert_error_contains(cjk, "CJK 혼입: '过'")
-        self.assert_error_contains(cjk, "한글(한자) 설명 패턴 외 사용 금지")
+        self.assert_error_contains(cjk, "코드블록·인라인 백틱(`...`) 외 사용 금지")
 
 
 class TestCheckCjkUnit(CjkFixtureTestCase):
@@ -196,13 +198,19 @@ class TestCheckCjkUnit(CjkFixtureTestCase):
         self.assertEqual(len(errors), 1)
         self.assert_error_contains(errors, "过程")
 
-    def test_direct_call_allows_hangul_cjk_paren(self):
-        errors = self.cjk_check("자체 점검(自检)은 핵심이다.")
+    def test_direct_call_allows_inline_backtick_cjk(self):
+        errors = self.cjk_check("용어 `自检`는 중국어 표현이다.")
         self.assertEqual(errors, [])
+
+    def test_direct_call_blocks_hangul_cjk_paren(self):
+        # 괄호 예외 폐지 — 직접 호출에서도 차단.
+        errors = self.cjk_check("자체 점검(自检)은 핵심이다.")
+        self.assertEqual(len(errors), 1)
+        self.assert_error_contains(errors, "自")
 
     def test_direct_call_blocks_paren_end_mixed_cjk(self):
         # 괄호 끝 혼입 케이스 — 직접 호출에서도 차단.
-        errors = self.cjk_check("확인(AGP 최소·로컬 설치済み) 참고.")
+        errors = self.cjk_check("확인(설치済み) 참고.")
         self.assertEqual(len(errors), 1)
         self.assert_error_contains(errors, "済")
 
