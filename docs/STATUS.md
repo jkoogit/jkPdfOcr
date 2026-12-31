@@ -15,7 +15,9 @@ updated: 2026-12-31
 - **P01-02-08 · P01-02-09 TC11 통합 검증 및 472면 `_byImg.pdf` 완주 (2026-12-31)** — 12면 골드셋(7,869자)에서 **`PepperOCR-VL`(Q4_K_M) CER_raw 7.56%(micro 6.51% · 3.31초/면 · 10/12면 1위)** 확정, 472면 전권 완주(38.9분, 중앙값 유사도 0.896), 환각 가드(순백 4면·폭주 `pg_089` 오탐 0) 검증 완료. **`OCRia-nano` CPU BBox(≥0.7 매칭 91.0%) + Gutter 2단 감지 + v2 역매핑 + Tz 스케일 + baseline 0.28**로 **`그냥Postgres_vnxㅁ_byImg.pdf`(795.44 MB, 472면) `ALL PASS` 및 `req_done\261231\` 이동 완료**.
 - **P01-02-10 배치 자동화·정규화·3건 보고서 완료 (2026-12-31)** — 3줄 정규화(`html.unescape`·`\_`→`_`·`*` 보존) + 고아 줄 문맥 연결(BBox 줄 분리 유지) + `nightly_batch.py`(req_image/req_pdf 양쪽 지원) + 안전장치 3종(ALL PASS exit 0/2·max_retries=3·타임아웃) + 단위 21/21·안전장치 8/8·5면 스모크 5.0초 `ALL PASS` + 보고서 3건(상세·결과·세미나).
 - **P01-02-11 check_cjk 자동 검사 이식 완료 (2026-12-31)** — 이슈 #27: `llok` S12(`BKL-INFRA-011`)의 `check_cjk`를 `scripts/check_harness.py` **규칙 7**로 이식 — CJK(한자·일본어·태국어·데바나가리 등) 혼입 스캔 + `한글(한자)` 설명 패턴 허용(영어 라틴·코드블록·인라인 코드 제외). **허용 패턴 엄격화(S12 허점 보완)**: 괄호 안에 CJK 문자·공백·가운뎃점만 있는 경우만 허용 — 한글·영문과 섞인 괄호 끝 혼입도 차단. 단위테스트 `scripts/test_check_cjk.py` **20건** + 기존 `test_check_harness.py` **54건** 통과. 기존 문서 혼입 **1건(2자)** 발견·정정(엔진 비교평가 표 `(미확인)`). check_harness 오류 **0건**(44문서). `scripts/tc10/check_hanja.py`는 보존.
-- **다음 태스크**: P01-03(PRD) / P01-04(아키텍처·데이터·API) — 보스 지시 대기.
+- **P01-02-12 CJK 방지 통일 룰셋 반영 (2026-12-31)** — 괄호 예외 폐지(`ALLOWED_CJK_PAREN_RE` 삭제): 코드블록·인라인 백틱만 허용, 잔여 CJK 하드 오류. 단위테스트 21건 갱신. check_harness 오류 **0건**.
+- **P01-02-13 `--run` 실전 러너 + zip 하위폴더 지원 완료 (2026-12-31)** — `nightly_batch.py --run [--limit N] [--dry-run]` 완성: **2단계 시분할**(Phase 1 GPU: 로모 중지 → `PepperOCR-VL` 면 텍스트 `res_ocr\{yymmdd}\<book>\_pepper_cache\` 이어하기 → `try/finally` 로모 자동 재기동 `200/401` 확인 / Phase 2 CPU: `OCRia-nano` BBox + `text_normalize` + v2 역매핑 조립 → `verify_pdf` → 임시 리소스 삭제 → 원본 이동) · **zip 하위폴더 재귀 추출**(`os.walk` — 하위폴더 `.jpg/.jpeg/.png` 누락 0, CZUR 텍스트 미사용, `__MACOSX` 잔재 제외) · **임시 해제 폴더 `rmtree` + 원본만 이동**(성공 `req_done\{yymmdd}\` / 실패 `req_fail\{yymmdd}\`) · 안전장치 3종 유지(ALL PASS 시에만 이동·max_retries=3·타임아웃) · 단위테스트 **11건** + 기존 **29건** 통과 · `--dry-run` 3건 검증(도메인 주도 설계 604면 · 사피엔스 639면 · 그냥Postgres 472면).
+- **다음 태스크**: P01-02-13 `--run` 실전 배치(보스 실행) → P01-03(PRD) / P01-04(아키텍처·데이터·API) — 보스 지시 대기.
 
 ## 2. 활성 태스크
 
@@ -31,6 +33,8 @@ updated: 2026-12-31
 | P01-02-09 BBox A/B·v2 `_byImg.pdf` 완주 | #1 | `task/P01-02-08-09-tc11-summary` | **완료** (2026-12-31) | 선행: P01-02-08 / 후속: P01-02-10 | OCRia-nano BBox + v2 역매핑 + 472면 PDF `ALL PASS` + Foxit 시각 검증 | 보스 |
 | P01-02-10 배치 자동화·정규화·3건 보고서 | #1 | `task/P01-02-10-nightly-batch-JKWS` | **완료** (2026-12-31) | 선행: P01-02-09 | 3줄 정규화·고아 줄·`nightly_batch.py`·안전장치 3종·보고서 3건 | 보스 |
 | P01-02-11 check_cjk 자동 검사 이식 | #27 | `task/P01-02-11-check-cjk-JKWS` | **완료** (2026-12-31) | 선행: P01-02-10 / 후속: 없음 | check_harness 규칙 7 `check_cjk` + 단위테스트 20건 + 기존 문서 혼입 0건 | 보스 |
+| P01-02-12 CJK 방지 통일 룰셋 반영 | - | `task/P01-02-12-cjk-unified-rule-JKWS` | **완료** (2026-12-31) | 선행: P01-02-11 / 후속: 없음 | 괄호 예외 폐지 + 잔여 CJK 하드 오류 + 단위테스트 21건 | 보스 |
+| P01-02-13 `--run` 실전 러너·zip 하위폴더 | - | `task/P01-02-13-nightly-runner-JKWS` | **완료** (2026-12-31) | 선행: P01-02-10 / 후속: 보스 실전 배치 실행 | `--run` 2단계 시분할 + zip 재귀 추출 + 단위테스트 11건 + dry-run 3건 | 보스 |
 
 ## 3. 완료된 태스크
 
@@ -49,6 +53,8 @@ updated: 2026-12-31
 | P01-02-09 BBox A/B·v2 `_byImg.pdf` 완주 | OCRia-nano BBox + Gutter 2단 + v2 역매핑 + Tz + baseline 0.28 | **795.44 MB · 472면 `ALL PASS`** · Foxit 검증 · `req_done\261231\` 이동 | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) |
 | P01-02-10 배치 자동화·정규화·3건 보고서 | 3줄 정규화 + 고아 줄 문맥 연결 + `nightly_batch.py` + 안전장치 3종 | **단위 21/21·안전장치 8/8·5면 스모크 5.0초 `ALL PASS`** · 보고서 3건 | [상세 기술 보고서](/docs/05.학습/03.실험/261231_P01-02-10_OCR파이프라인_상세_기술보고서.md) |
 | P01-02-11 check_cjk 자동 검사 이식 | `llok` S12(`BKL-INFRA-011`) 규칙 7 이식 + 허용 패턴 엄격화(S12 허점 보완) + 단위테스트 20건 + 기존 혼입 1건(2자) 정정 | **check_harness 오류 0건(44문서)·단위테스트 20/20+54/54** | [#27](https://github.com/jkoogit/jkPdfOcr/issues/27) |
+| P01-02-12 CJK 방지 통일 룰셋 반영 | 괄호 예외 폐지(`ALLOWED_CJK_PAREN_RE` 삭제) — 코드블록·인라인 백틱만 허용 + 잔여 CJK 하드 오류 + 단위테스트 21건 갱신 | **check_harness 오류 0건·단위테스트 21/21** | PR #31 |
+| P01-02-13 `--run` 실전 러너·zip 하위폴더 | 2단계 시분할 러너(로모 시분할 + PepperOCR-VL + OCRia-nano) + zip `os.walk` 재귀 추출 + 임시정리·원본이동 + 단위테스트 11건 | **단위 11/11·기존 29/29·dry-run 3건(604+639+472면)** | - |
 
 ## 4. 확정된 다음 작업 대상 (세분화 계획 — 보스 지시: 대형 작업 분할)
 
@@ -107,3 +113,4 @@ updated: 2026-12-31
 | 2026-12-31 | P01 | P01-02-10 | 보스 | 배치 자동화·정규화·3건 보고서: 3줄 정규화 + 고아 줄 문맥 연결 + `nightly_batch.py` + 안전장치 3종 + 보고서 3건 + TC11 L52 정정 | OpenCode | Qwen4-35B | [상세 기술 보고서](/docs/05.학습/03.실험/261231_P01-02-10_OCR파이프라인_상세_기술보고서.md) | 태스크정리 |
 | 2026-12-31 | P01 | P01-02-11 | 보스 | check_cjk 자동 검사 이식: check_harness 규칙 7 `check_cjk` 추가(허용 패턴 엄격화·S12 허점 보완) + 단위테스트 20건 + 기존 문서 혼입 1건(2자) 정정 | OpenCode | Qwen4-35B | [#27](https://github.com/jkoogit/jkPdfOcr/issues/27) | 태스크정리 |
 | 2026-12-31 | P01 | P01-02-12 | 보스 | CJK 방지 통일 룰셋 반영: 괄호 예외 폐지(`ALLOWED_CJK_PAREN_RE` 삭제) — 코드블록·인라인 백틱만 허용, 잔여 CJK 하드 오류 + 단위테스트 21건 갱신 | OpenCode | Qwen4-35B | - | 태스크정리 |
+| 2026-12-31 | P01 | P01-02-13 | 보스 | `--run` 실전 러너(2단계 시분할: 로모 시분할 + PepperOCR-VL + OCRia-nano) + zip 하위폴더 재귀 추출(`os.walk`) + 임시정리·원본이동 + 단위테스트 11건 + dry-run 3건 검증 | OpenCode | Qwen4-35B | - | 태스크정리 |
