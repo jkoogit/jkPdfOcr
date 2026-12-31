@@ -349,6 +349,10 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
 
     순백 면: 이미지만 (텍스트 레이어 비움). 폭주 면: OCRia 폴백.
     그 외: 캐시 BBox + Pepper 정렬(신규 정규화 + 고아 줄 연결).
+
+    #36: 비순백 면의 BBox 캐시 이상(없음/오류/0줄)은 책 전체를 중단시키지 않고
+    이미지 전용 삽입(텍스트 레이어 비움) 폴백 + `no_bbox_fallback` 카운트.
+    단, 폴백 면 비율이 50% 초과(전체 2면 이상)면 실제 OCR 장애로 판단해 중단.
     """
     from reportlab.pdfgen import canvas
     from reportlab.pdfbase import pdfmetrics
@@ -356,14 +360,35 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
     pdfmetrics.registerFont(TTFont(FONT_NAME, FONT_PATH))
 
     runaway_pages = set(runaway_pages or [])
+    # #36: 사전 스캔 — 순백/폴백 면 분류 (white_stats 1회 계산 재사용)
+    prescan = []
+    fallback_pgs = []
+    for pg, img in page_imgs:
+        st = white_stats(img)
+        prescan.append(st)
+        if is_white(st):
+            continue
+        ext = cache.get(str(pg))
+        if not ext or not ext.get('lines') or ext.get('error'):
+            fallback_pgs.append(pg)
+    total = len(page_imgs)
+    if total >= 2 and len(fallback_pgs) / total > 0.5:
+        raise RuntimeError(
+            f'BBox 캐시 이상 면 {len(fallback_pgs)}/{total}면(>50%) — '
+            f'OCR 장애로 판단, 조립 중단: {fallback_pgs[:20]}')
+    if fallback_pgs:
+        log(f'  WARNING: BBox 캐시 이상(없음/오류/0줄) {len(fallback_pgs)}면 — '
+            f'이미지만 삽입 폴백: {fallback_pgs[:20]}')
+
     c = canvas.Canvas(out_path)
     c.setAuthor('pdfrend')
     c.setTitle(f'{doc_id} searchable PDF')
     c.setCreator('nightly_batch (reportlab, CPU)')
-    stats_tot = {'lines': 0, 'mapped': 0, 'line_fallback': 0, 'white': 0}
+    stats_tot = {'lines': 0, 'mapped': 0, 'line_fallback': 0, 'white': 0,
+                 'no_bbox_fallback': 0}
+    fallback_set = set(fallback_pgs)
 
-    for pg, img in page_imgs:
-        stats = white_stats(img)
+    for (pg, img), stats in zip(page_imgs, prescan):
         if is_white(stats):
             W, H = DEFAULT_W, DEFAULT_H
             c.setPageSize((W, H))
@@ -372,9 +397,17 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
             log(f'  면 {pg}: 순백 스킵 (텍스트 레이어 비움)')
             c.showPage()
             continue
+        if pg in fallback_set:
+            # #36: 이미지 전용 삽입 (텍스트 레이어 비움) — 책 전체 중단 없음
+            W, H = DEFAULT_W, DEFAULT_H
+            c.setPageSize((W, H))
+            c.drawImage(img, 0, 0, width=W, height=H, preserveAspectRatio=False)
+            stats_tot['no_bbox_fallback'] += 1
+            log(f'  면 {pg}: BBox 캐시 이상 — 이미지 전용 삽입 '
+                f'(텍스트 레이어 비움)')
+            c.showPage()
+            continue
         ext = cache.get(str(pg))
-        if not ext or not ext.get('lines') or ext.get('error'):
-            raise RuntimeError(f'BBox 캐시 없음/오류: 면 {pg}')
         W = ext['width'] or DEFAULT_W
         H = ext['height'] or DEFAULT_H
         ordered = reading_order(ext['lines'], W)
@@ -598,6 +631,9 @@ def stop_lomo():
 
     종료 순서: 자식 트리 → 조상(위) → 리스너 마지막 (TC11 오케스트레이터 동일).
     이후 포트 8008 닫힘 + GPU 메모리 해제 대기(각 최대 60초, 경고 후 진행).
+
+    #38: 조상 체인은 배치 자기 자신(os.getpid())에서 반드시 정지하고,
+    kill_order에서도 자기 PID를 제거 — 배치 스스로 종료되는 사고 방지.
     """
     listen_pids = _lomo_listen_pids()
     if not listen_pids:
@@ -611,6 +647,8 @@ def stop_lomo():
             parent = psutil.Process(pid).parent()
             depth = 0
             while parent and depth < 10:
+                if parent.pid == os.getpid():
+                    break  # #38: 배치 자기 자신 도달 — 조상 추적 정지
                 if parent.name().lower() not in LOMO_ANCESTOR_NAMES:
                     break
                 ancestors.add(parent.pid)
@@ -629,6 +667,8 @@ def stop_lomo():
     kill_order = (sorted(descendants)
                   + sorted(ancestors - descendants, reverse=True)
                   + sorted(listen_pids))
+    # #38: 자기 PID 방어 (조상 체인 오추적 시에도 배치 자기 자신 보호)
+    kill_order = [p for p in kill_order if p != os.getpid()]
     log(f'  로모 중지: 리스너={sorted(listen_pids)} '
         f'조상={sorted(ancestors)} 자식트리={len(descendants)}개')
     _kill_pids(kill_order)
@@ -660,7 +700,7 @@ def restart_lomo():
         return False
     log(f'  start.bat 실행 (작업폴더: {os.path.dirname(LOMO_START_BAT)})')
     subprocess.Popen(
-        ['cmd.exe', '/c', f'"{LOMO_START_BAT}"'],
+        ['cmd.exe', '/c', LOMO_START_BAT],
         cwd=os.path.dirname(LOMO_START_BAT),
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     t0 = time.time()
