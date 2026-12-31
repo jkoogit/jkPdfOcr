@@ -14,6 +14,7 @@ updated: 2026-12-31
 - **P01-02-07 Tesseract 5 + OCRmyPDF 검증(TC10) 완료 + 승급 (2026-12-30)** — 인식률 **76.85%**(jkub 57.29% 대비 +19.6%p, 목표 90%+ 미달) + 속도 **2.1초/면**(easyocr 대비 ~40배). **OCRmyPDF 텍스트레이어 한글 공백 결함 발견**(업스트림 #1798) → 최종 파이프라인은 **Tesseract raw + 자체 reportlab/pypdf 조립** 권고. 보고서(PR #17) + **dev→stg 승급(PR #18, stg=6762e99)**.
 - **P01-02-08 · P01-02-09 TC11 통합 검증 및 472면 `_byImg.pdf` 완주 (2026-12-31)** — 12면 골드셋(7,869자)에서 **`PepperOCR-VL`(Q4_K_M) CER_raw 7.56%(micro 6.51% · 3.31초/면 · 10/12면 1위)** 확정, 472면 전권 완주(38.9분, 중앙값 유사도 0.896), 환각 가드(순백 4면·폭주 `pg_089` 오탐 0) 검증 완료. **`OCRia-nano` CPU BBox(≥0.7 매칭 91.0%) + Gutter 2단 감지 + v2 역매핑 + Tz 스케일 + baseline 0.28**로 **`그냥Postgres_vnxㅁ_byImg.pdf`(795.44 MB, 472면) `ALL PASS` 및 `req_done\261231\` 이동 완료**.
 - **P01-02-10 배치 자동화·정규화·3건 보고서 완료 (2026-12-31)** — 3줄 정규화(`html.unescape`·`\_`→`_`·`*` 보존) + 고아 줄 문맥 연결(BBox 줄 분리 유지) + `nightly_batch.py`(req_image/req_pdf 양쪽 지원) + 안전장치 3종(ALL PASS exit 0/2·max_retries=3·타임아웃) + 단위 21/21·안전장치 8/8·5면 스모크 5.0초 `ALL PASS` + 보고서 3건(상세·결과·세미나).
+- **P01-02-11 check_cjk 자동 검사 이식 완료 (2026-12-31)** — 이슈 #27: `llok` S12(`BKL-INFRA-011`)의 `check_cjk`를 `scripts/check_harness.py` **규칙 7**로 이식 — CJK(한자·일본어·태국어·데바나가리 등) 혼입 스캔 + `한글(한자)` 설명 패턴 허용(영어 라틴·코드블록·인라인 코드 제외). **허용 패턴 엄격화(S12 허점 보완)**: 괄호 안에 CJK 문자·공백·가운뎃점만 있는 경우만 허용 — 한글·영문과 섞인 괄호 끝 혼입도 차단. 단위테스트 `scripts/test_check_cjk.py` **20건** + 기존 `test_check_harness.py` **54건** 통과. 기존 문서 혼입 **1건(2자)** 발견·정정(엔진 비교평가 표 `(미확인)`). check_harness 오류 **0건**(44문서). `scripts/tc10/check_hanja.py`는 보존.
 - **다음 태스크**: P01-03(PRD) / P01-04(아키텍처·데이터·API) — 보스 지시 대기.
 
 ## 2. 활성 태스크
@@ -29,6 +30,7 @@ updated: 2026-12-31
 | P01-02-08 TC11 엔진 비교·472면 완주 | #1 | `task/P01-02-08-09-tc11-summary` | **완료** (2026-12-31) | 선행: P01-02-07 / 후속: P01-02-09 | 12면 골드셋 6종 비교 + PepperOCR-VL 472면 + 환각 가드 실증 | 보스 |
 | P01-02-09 BBox A/B·v2 `_byImg.pdf` 완주 | #1 | `task/P01-02-08-09-tc11-summary` | **완료** (2026-12-31) | 선행: P01-02-08 / 후속: P01-02-10 | OCRia-nano BBox + v2 역매핑 + 472면 PDF `ALL PASS` + Foxit 시각 검증 | 보스 |
 | P01-02-10 배치 자동화·정규화·3건 보고서 | #1 | `task/P01-02-10-nightly-batch-JKWS` | **완료** (2026-12-31) | 선행: P01-02-09 | 3줄 정규화·고아 줄·`nightly_batch.py`·안전장치 3종·보고서 3건 | 보스 |
+| P01-02-11 check_cjk 자동 검사 이식 | #27 | `task/P01-02-11-check-cjk-JKWS` | **완료** (2026-12-31) | 선행: P01-02-10 / 후속: 없음 | check_harness 규칙 7 `check_cjk` + 단위테스트 20건 + 기존 문서 혼입 0건 | 보스 |
 
 ## 3. 완료된 태스크
 
@@ -46,6 +48,7 @@ updated: 2026-12-31
 | P01-02-08 TC11 엔진 비교·472면 완주 | 12면 골드셋(7,869자) 6종 + PepperOCR-VL 472면 + 환각 가드 | **CER_raw 7.56%**(micro 6.51%) · 472면 38.9분(유사도 0.896) · 오탐 0 가드 | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) |
 | P01-02-09 BBox A/B·v2 `_byImg.pdf` 완주 | OCRia-nano BBox + Gutter 2단 + v2 역매핑 + Tz + baseline 0.28 | **795.44 MB · 472면 `ALL PASS`** · Foxit 검증 · `req_done\261231\` 이동 | [TC11 통합 보고서](/docs/05.학습/03.실험/261231_TC11_PepperOCR-VL_OCRia-nano_통합검증_보고서.md) |
 | P01-02-10 배치 자동화·정규화·3건 보고서 | 3줄 정규화 + 고아 줄 문맥 연결 + `nightly_batch.py` + 안전장치 3종 | **단위 21/21·안전장치 8/8·5면 스모크 5.0초 `ALL PASS`** · 보고서 3건 | [상세 기술 보고서](/docs/05.학습/03.실험/261231_P01-02-10_OCR파이프라인_상세_기술보고서.md) |
+| P01-02-11 check_cjk 자동 검사 이식 | `llok` S12(`BKL-INFRA-011`) 규칙 7 이식 + 허용 패턴 엄격화(S12 허점 보완) + 단위테스트 20건 + 기존 혼입 1건(2자) 정정 | **check_harness 오류 0건(44문서)·단위테스트 20/20+54/54** | [#27](https://github.com/jkoogit/jkPdfOcr/issues/27) |
 
 ## 4. 확정된 다음 작업 대상 (세분화 계획 — 보스 지시: 대형 작업 분할)
 
@@ -102,3 +105,4 @@ updated: 2026-12-31
 | 2026-12-31 | P01 | P01-02-08~09 | 보스 | P01 세션 3단계 회고: TC11 VLM OCR·Searchable PDF·피클 6세션 통합 (Keep/Problem/Try) | OpenCode | Qwen4-35B | [세션3단계 회고](/docs/03.개발/06.회고/261231_회고-P01_세션3단계_TC11-VLM-OCR-SearchablePDF-피클통합.md) | 세션정리 |
 | 2026-12-31 | P01 | P01-02-08~09 | 보스 | dev→stg 승급 (PR #25, stg=f29f8a6) — P01 세션 3단계 회고·세션정리 반영 | OpenCode | Qwen4-35B | - | 태스크승급 |
 | 2026-12-31 | P01 | P01-02-10 | 보스 | 배치 자동화·정규화·3건 보고서: 3줄 정규화 + 고아 줄 문맥 연결 + `nightly_batch.py` + 안전장치 3종 + 보고서 3건 + TC11 L52 정정 | OpenCode | Qwen4-35B | [상세 기술 보고서](/docs/05.학습/03.실험/261231_P01-02-10_OCR파이프라인_상세_기술보고서.md) | 태스크정리 |
+| 2026-12-31 | P01 | P01-02-11 | 보스 | check_cjk 자동 검사 이식: check_harness 규칙 7 `check_cjk` 추가(허용 패턴 엄격화·S12 허점 보완) + 단위테스트 20건 + 기존 문서 혼입 1건(2자) 정정 | OpenCode | Qwen4-35B | [#27](https://github.com/jkoogit/jkPdfOcr/issues/27) | 태스크정리 |
