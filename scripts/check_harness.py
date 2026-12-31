@@ -11,6 +11,7 @@ jkPdfOcr 하네스 검사 스크립트 (Python 3 표준 라이브러리 전용, 
   4. docs/ 하위 모든 폴더에 README_주제.md가 있는지
   5. docs/03.개발/06.회고/ 의 회고 문서(README_주제.md, README.md 제외)에 Keep / Problem / Try 절이 있는지
   6. docs/ 아래 문서는 최대 2단계 폴더 깊이(docs/NN.분류/MM.하위/파일.md)까지만 있는지 (docs/STATUS.md 제외)
+  7. CJK(한자·일본어·태국어·데바나가리 등) 혼입 검사 — `한글(한자)` 설명 패턴 외 사용 금지 (영어 제외)
 
 사용법:
   python3 scripts/check_harness.py
@@ -68,6 +69,29 @@ EXTERNAL_TARGET_RE = re.compile(r"^(https?://|mailto:|tel:|#)", re.IGNORECASE)
 STATUS_LINE_RE = re.compile(r"^\s*status\s*:")
 LINK_TITLE_SPLIT_RE = re.compile(r"""\s+["'(]""")
 HEADING_RE = re.compile(r"^#{1,6}\s")
+
+# ------------------------------------------------------------------ #
+# 규칙 7: CJK(한자·일본어·태국어·데바나가리 등) 혼입 검사               #
+# ------------------------------------------------------------------ #
+# 한자/CJK 문자 범위 (영어 라틴 문자 제외)
+_CJK_CLASS = (
+    "\u3400-\u4dbf"   # CJK 확장 A
+    "\u4e00-\u9fff"   # CJK 통합 한자
+    "\uf900-\ufaff"   # CJK 호환 한자
+    "\u3040-\u309f"   # 일본어 히라가나
+    "\u30a0-\u30ff"   # 일본어 가타카나
+    "\u0e00-\u0e7f"   # 태국어
+    "\u0900-\u097f"   # 데바나가리
+)
+CJK_CHAR_RE = re.compile(f"[{_CJK_CLASS}]")
+# 한글 문자 범위
+_HANGUL_CLASS = "\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\ua960-\ua97c\ud7b0-\ud7ff"
+# 허용 패턴: 한글 문자 바로 뒤 괄호 안에 CJK 문자·공백·가운뎃점만 있는 `한글(한자)` 설명 패턴.
+# llok S12 허점 보완 — 괄호 안에 한글·영문 등 다른 문자가 섞이면 허용하지 않아
+# 괄호 끝 CJK 혼입(한글·영문과 섞인 경우)도 함께 차단한다.
+ALLOWED_CJK_PAREN_RE = re.compile(
+    f"[{_HANGUL_CLASS}]\\([{_CJK_CLASS}\\s·・、]+\\)"
+)
 
 
 def rel_path(root, file):
@@ -449,6 +473,39 @@ def check_retro_sections(file, raw_lines, root, errors):
 
 
 # ------------------------------------------------------------------ #
+# 규칙 7: CJK 혼입 검사                                               #
+# ------------------------------------------------------------------ #
+
+
+def check_cjk(file, stripped_lines, root, errors):
+    """
+    한글 문서에 CJK(한자·일본어·태국어·데바나가리 등) 문자 혼입을 검사한다.
+    허용 패턴: `한글(한자)` — 한글 텍스트 뒤에 CJK가 괄호로 설명되고,
+    괄호 안에 CJK 문자·공백·가운뎃점만 있는 경우에만 허용한다.
+    그 외 CJK 문자는 혼입 오류로 보고한다. 영어(라틴 문자)는 범위 제외.
+    """
+    for item in stripped_lines:
+        if item["code"] or not item["line"].strip():
+            continue
+        line = item["line"]
+        # 허용 패턴(한글(CJK)) 제거 후 잔여 CJK 확인
+        cleaned = ALLOWED_CJK_PAREN_RE.sub("", line)
+        match = CJK_CHAR_RE.search(cleaned)
+        if match:
+            # 혼입 위치의 컨텍스트 (주변 5자)
+            pos = match.start()
+            context = line[max(0, pos - 5) : pos + 6]
+            add_error(
+                errors,
+                root,
+                file,
+                item["line_no"],
+                f"CJK 혼입: '{match.group(0)}' (주변: '{context}') — "
+                "한글(한자) 설명 패턴 외 사용 금지",
+            )
+
+
+# ------------------------------------------------------------------ #
 # 선택: AGENTS.md · README.md · .ai/skills/*.md 링크 검사               #
 # ------------------------------------------------------------------ #
 
@@ -492,6 +549,7 @@ def run_checks(root, extra_links=False):
         check_links(file, stripped_lines, root, errors)
         check_history_table(file, stripped_lines, root, errors)
         check_retro_sections(file, raw_lines, root, errors)
+        check_cjk(file, stripped_lines, root, errors)
 
     check_topic_readmes(root, errors)
     check_max_depth(files, root, errors)
@@ -516,7 +574,7 @@ def print_summary(checked_files, extra_files, errors, extra_links=False):
         )
     print(
         "   - 규칙: status front matter · 상대경로 링크 · 하단 9컬럼 이력표 · "
-        "README_주제.md(전체 폴더) · 회고 Keep/Problem/Try · 최대 2단계 깊이"
+        "README_주제.md(전체 폴더) · 회고 Keep/Problem/Try · 최대 2단계 깊이 · CJK 혼입"
     )
 
     if errors:

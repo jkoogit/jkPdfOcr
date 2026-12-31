@@ -57,7 +57,7 @@ updated: 2026-12-28
 
 | 항목 | easyocr | RapidOCR |
 | --- | --- | --- |
-| 하드웨어 | jkub Ubuntu 2GB/2CPU | JKWS Windows (不详) |
+| 하드웨어 | jkub Ubuntu 2GB/2CPU | JKWS Windows (미확인) |
 | 호출 | HTTP multipart (네트워크 오버헤드 포함) | 로컬 Python 직접 호출 |
 | 검출 리사이즈 | 엔진 내부 (미확인) | ~960px (기본값) |
 
