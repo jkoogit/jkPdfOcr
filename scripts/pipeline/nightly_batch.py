@@ -1,15 +1,26 @@
 # -*- coding: utf-8 -*-
-r"""nightly_batch.py — 야간 배치 파이프라인 (P01-02-10).
+r"""nightly_batch.py — 야간 배치 파이프라인 (P01-02-10 · P01-02-13).
 
-파이프라인: 입력 발견(req_image/req_pdf) → 면 추출 → (캐시|OCR) → BBox
-→ 정렬(신규 정규화) → PDF 조립(reportlab) → 검증 → 이동(req_done/req_fail).
+모드:
+  --smoke    : 대표 5면 스모크 테스트 (캐시 재사용, 원본 무변경)
+  --discover : req_image/req_pdf 신규 작업 스캔 (읽기 전용)
+  --run      : 실전 러너 (P01-02-13) — 2단계 시분할 배치 처리
+  --dry-run  : --run과 동일하되 로모/GPU/원본 이동 없이 계획만 출력
+
+--run 파이프라인 (2단계 시분할 — 로모 1회 중지/복귀, 65권 대량 대응):
+  입력 발견(req_image 폴더·zip + req_pdf) → 면 추출(zip 하위폴더 재귀)
+  → Phase 1(GPU): 로모 중지 → PepperOCR-VL 면 텍스트(_pepper_cache, 이어하기)
+     → try/finally 로모 자동 재기동(200/401 확인)
+  → Phase 2(CPU): OCRia-nano BBox + text_normalize + v2 역매핑 PDF 조립
+  → 검증(verify_pdf) → 임시 리소스 삭제 → 원본 이동(req_done/req_fail).
 
 안전장치 3종 (하드 로직):
-  ① ALL PASS → exit 0 / 검증 실패 → 이동 생략·exit 2
+  ① ALL PASS → exit 0 / 검증 실패 → req_fail 이동·exit 2
   ② max_retries=3 (면/잡 단위 재시도 상한)
   ③ 타임아웃 (면/잡 단위 subprocess timeout)
 
-제약: 로모 중지 없음 · 전권 OCR 재실행 없음(캐시 재사용) · 원본 req_done/req_pdf 무변경.
+제약: 기존 CZUR OCR 텍스트 미사용(이미지만 꺼내 새로 처리) ·
+  --smoke/--discover는 로모 중지 없음·원본 무변경 · --run은 로모 시분할 후 자동 복귀.
 """
 import sys, os, re, json, time, glob, shutil, zipfile, difflib, subprocess
 from collections import Counter
@@ -39,6 +50,34 @@ SMOKE_PAGES = [25, 30, 89, 176, 466]
 MAX_RETRIES = 3
 PAGE_TIMEOUT = 120       # 면 단위 subprocess timeout (초)
 JOB_TIMEOUT = 3600       # 잡 단위 timeout (초)
+
+# 이미지 확장자 (zip 하위폴더 재귀 추출 대상)
+IMG_EXTS = ('.jpg', '.jpeg', '.png')
+
+# ---------------------------------------------------------------------------
+# P01-02-13: --run 실전 러너 — 로모 시분할 + PepperOCR-VL(GPU) + OCRia-nano(CPU)
+# ---------------------------------------------------------------------------
+LOMO_PORT = 8008
+PEPPER_PORT = 8090
+LLAMA_SERVER = r'D:\dev\workspace\ai\llama.cpp\b13810\llama-server.exe'
+PEPPER_GGUF = r'D:\dev\workspace\ai\models\pepperocr\PepperOCR-VL.Q4_K_M.gguf'
+PEPPER_MMPROJ = r'D:\dev\workspace\ai\models\pepperocr\PepperOCR-VL.mmproj-Q8_0.gguf'
+LOMO_START_BAT = r'D:\dev\workspace\ai\qwen4-local\Amperite\start.bat'
+PEPPER_PROMPT_PATH = os.path.join(BASE, r'tc11\prompt.txt')
+PEPPER_API = f'http://127.0.0.1:{PEPPER_PORT}/v1/chat/completions'
+PEPPER_MAX_SIDE = 2339       # 200 DPI 상당 (TC11 확정값)
+PEPPER_JPEG_Q = 90
+PEPPER_PAGE_TIMEOUT = 900    # 면 단위 API timeout (초)
+PEPPER_HEALTH_TIMEOUT = 180  # llama-server /health 대기 (초)
+LOMO_RESTART_TIMEOUT = 300   # 로모 재기동 /v1/models 대기 (초)
+GPU_FREE_MIB = 2048          # 로모 종료 후 GPU 메모리 해제 기준 (MiB)
+# 로모 조상 체인 허용 프로세스 (이 외 조상은 시스템/스케줄러라 워킹 정지)
+LOMO_ANCESTOR_NAMES = frozenset((
+    'cmd.exe', 'conhost.exe', 'basalt.exe', 'python.exe',
+    'powershell.exe', 'pwsh.exe',
+))
+# 실전 검증 최소 용량 (면당 20KB 하한 — 스모크 MIN_PDF_BYTES와 별도)
+RUN_MIN_BYTES_PER_PAGE = 20 * 1024
 
 # PDF / 검증
 FONT_PATH = r'C:\Windows\Fonts\malgun.ttf'
@@ -422,8 +461,12 @@ def discover_jobs():
     return jobs
 
 
-def extract_pdf_pages(pdf_path, out_dir, timeout=PAGE_TIMEOUT):
-    """req_pdf → 면 이미지 추출 (pypdfium2, 타임아웃 ③)."""
+def extract_pdf_pages(pdf_path, out_dir, timeout=JOB_TIMEOUT):
+    """req_pdf → 면 이미지 추출 (pypdfium2, 타임아웃 ③ — 잡 단위).
+
+    472면급 PDF 렌더는 면 단위 120초가 아닌 잡 단위 JOB_TIMEOUT(1시간) 기준
+    (P01-02-13: --run 실전 PDF 잡에서 면 수 비례 소요 대응).
+    """
     def _do():
         import pypdfium2 as pdfium
         os.makedirs(out_dir, exist_ok=True)
@@ -443,15 +486,665 @@ def extract_pdf_pages(pdf_path, out_dir, timeout=PAGE_TIMEOUT):
 
 
 def extract_zip_pages(zip_path, out_dir):
-    """req_image zip → 면 이미지 추출."""
+    """req_image zip → 면 이미지 추출 (zip 하위폴더 재귀 지원, P01-02-13).
+
+    os.walk로 전 폴더 재귀 스캔: zip 내부 하위폴더의 .jpg/.jpeg/.png도
+    누락 없이 상대경로 정렬 추출. 비이미지 파일(CZUR 텍스트·중첩 zip 등)과
+    macOS 잔재(__MACOSX 폴더·._ 리소스 포크)는 무시.
+    반환: [(면번호 1-based, 절대경로), ...]
+    """
     os.makedirs(out_dir, exist_ok=True)
     with zipfile.ZipFile(zip_path) as zf:
         zf.extractall(out_dir)
-    paths = []
-    for i, f in enumerate(sorted(os.listdir(out_dir))):
-        if f.lower().endswith(('.jpg', '.jpeg', '.png')):
-            paths.append((i + 1, os.path.join(out_dir, f)))
-    return paths
+    rel_paths = []
+    for root, dirs, files in os.walk(out_dir):
+        # __MACOSX 잔재 폴더는 스캔 제외
+        dirs[:] = [d for d in dirs if d != '__MACOSX']
+        if os.path.basename(root) == '__MACOSX':
+            continue
+        for f in files:
+            if f.startswith('._'):
+                continue  # AppleDouble 리소스 포크
+            if f.lower().endswith(IMG_EXTS):
+                rel = os.path.relpath(os.path.join(root, f), out_dir)
+                rel_paths.append(rel.replace(os.sep, '/'))
+    rel_paths.sort(key=lambda s: s.lower())
+    return [(i + 1, os.path.join(out_dir, p.replace('/', os.sep)))
+            for i, p in enumerate(rel_paths)]
+
+
+# ---------------------------------------------------------------------------
+# 로모 시분할 제어 (P01-02-13) — 중지 → PepperOCR-VL → try/finally 재기동
+# ---------------------------------------------------------------------------
+def lomo_healthy(timeout=5):
+    """로모 헬스체크: GET /v1/models → 200 또는 401이면 정상.
+
+    401 = API 키 인증 필요(서버는 응답 중)이므로 정상 복구로 간주
+    (TC11 Restart-Lomo 동일 기준).
+    """
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(f'http://127.0.0.1:{LOMO_PORT}/v1/models')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status in (200, 401)
+    except urllib.error.HTTPError as e:
+        return e.code in (200, 401)
+    except OSError:
+        return False
+
+
+def _lomo_listen_pids():
+    """포트 8008 LISTEN 상태 PID 집합 (psutil)."""
+    import psutil
+    pids = set()
+    for conn in psutil.net_connections(kind='inet'):
+        if (conn.laddr and conn.laddr.port == LOMO_PORT
+                and conn.status == psutil.CONN_LISTEN and conn.pid):
+            pids.add(conn.pid)
+    return pids
+
+
+def _kill_pids(pids):
+    """PID 목록 terminate(5초 grace) → 잔존 kill."""
+    import psutil
+    procs = []
+    for pid in pids:
+        try:
+            procs.append(psutil.Process(pid))
+        except psutil.Error:
+            pass
+    if not procs:
+        return
+    _gone, alive = psutil.wait_procs(procs, timeout=5)
+    for p in alive:
+        try:
+            p.terminate()
+        except psutil.Error:
+            pass
+    _gone2, alive2 = psutil.wait_procs(alive, timeout=5)
+    for p in alive2:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(alive2, timeout=5)
+
+
+def _wait_gpu_free(max_wait=60):
+    """nvidia-smi GPU 메모리 해제 대기(< GPU_FREE_MIB MiB). 초과 시 경고 후 진행."""
+    t0 = time.time()
+    while time.time() - t0 < max_wait:
+        try:
+            p = subprocess.run(
+                ['nvidia-smi', '--query-gpu=memory.used',
+                 '--format=csv,noheader,nounits'],
+                capture_output=True, text=True, timeout=10)
+            line = (p.stdout or '').strip().splitlines()
+            if line:
+                mib = int(line[0].strip())
+                if mib < GPU_FREE_MIB:
+                    log(f'  GPU 메모리 해제 확인: {mib} MiB')
+                    return True
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(2)
+    log(f'  WARNING: {max_wait}초 후에도 GPU 메모리 {GPU_FREE_MIB} MiB 이상 — 진행')
+    return False
+
+
+def stop_lomo():
+    """로모(Basalt) 중지: 리스너 + 자식 트리 + 조상 체인.
+
+    종료 순서: 자식 트리 → 조상(위) → 리스너 마지막 (TC11 오케스트레이터 동일).
+    이후 포트 8008 닫힘 + GPU 메모리 해제 대기(각 최대 60초, 경고 후 진행).
+    """
+    listen_pids = _lomo_listen_pids()
+    if not listen_pids:
+        log('  로모: 포트 8008 LISTEN 프로세스 없음 — 이미 중지 상태')
+        return
+    # 조상 체인 (허용 프로세스만 추적, 시스템/스케줄러에서 워킹 정지)
+    import psutil
+    ancestors = set()
+    for pid in listen_pids:
+        try:
+            parent = psutil.Process(pid).parent()
+            depth = 0
+            while parent and depth < 10:
+                if parent.name().lower() not in LOMO_ANCESTOR_NAMES:
+                    break
+                ancestors.add(parent.pid)
+                parent = parent.parent()
+                depth += 1
+        except psutil.Error:
+            pass
+    # 자식 트리 (GPU 워커 포함)
+    descendants = set()
+    for pid in listen_pids:
+        try:
+            for child in psutil.Process(pid).children(recursive=True):
+                descendants.add(child.pid)
+        except psutil.Error:
+            pass
+    kill_order = (sorted(descendants)
+                  + sorted(ancestors - descendants, reverse=True)
+                  + sorted(listen_pids))
+    log(f'  로모 중지: 리스너={sorted(listen_pids)} '
+        f'조상={sorted(ancestors)} 자식트리={len(descendants)}개')
+    _kill_pids(kill_order)
+    # 포트 닫힘 대기 (최대 60초)
+    t0 = time.time()
+    port_closed = False
+    while time.time() - t0 < 60:
+        if not _lomo_listen_pids():
+            port_closed = True
+            break
+        time.sleep(0.5)
+    if port_closed:
+        log(f'  포트 8008 닫힘 확인 ({time.time() - t0:.1f}s)')
+    else:
+        log('  WARNING: 60초 후에도 포트 8008 열려 있음')
+    _wait_gpu_free()
+
+
+def restart_lomo():
+    """로모 재기동: start.bat 실행 → /v1/models 200/401 대기 (최대 300초).
+
+    이미 정상이면 재기동 생략. 실패 시 False 반환(경고 로그).
+    """
+    if lomo_healthy():
+        log(f'  로모 이미 정상 ({LOMO_PORT} /v1/models 200/401) — 재기동 생략')
+        return True
+    if not os.path.isfile(LOMO_START_BAT):
+        log(f'  ERROR: start.bat 없음 — 수동 확인 필요: {LOMO_START_BAT}')
+        return False
+    log(f'  start.bat 실행 (작업폴더: {os.path.dirname(LOMO_START_BAT)})')
+    subprocess.Popen(
+        ['cmd.exe', '/c', f'"{LOMO_START_BAT}"'],
+        cwd=os.path.dirname(LOMO_START_BAT),
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    t0 = time.time()
+    while time.time() - t0 < LOMO_RESTART_TIMEOUT:
+        if lomo_healthy():
+            log(f'  로모 재기동 확인: /v1/models 200/401 ({time.time() - t0:.1f}s)')
+            return True
+        time.sleep(3)
+    log(f'  WARNING: {LOMO_RESTART_TIMEOUT}초 후에도 로모 200/401 확인 실패 — 수동 확인 필요')
+    return False
+
+
+# ---------------------------------------------------------------------------
+# PepperOCR-VL (GPU, llama-server 포트 8090) — Phase 1 면 텍스트 생성
+# ---------------------------------------------------------------------------
+def _pepper_data_url(img_path):
+    """긴 변 2339px 이하 축소 → JPEG q=90 → data URL (TC11 전처리 동일)."""
+    import base64
+    import io
+    from PIL import Image
+    with Image.open(img_path) as im:
+        im = im.convert('RGB')
+        w, h = im.size
+        if max(w, h) > PEPPER_MAX_SIDE:
+            scale = PEPPER_MAX_SIDE / float(max(w, h))
+            im = im.resize(
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format='JPEG', quality=PEPPER_JPEG_Q)
+    return 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+def _pepper_call_api(data_url, prompt, temperature):
+    """(text, finish_reason) 반환 — TC11 추론 파라미터 동일."""
+    import requests
+    payload = {
+        'model': 'pepperocr',
+        'messages': [{
+            'role': 'user',
+            'content': [
+                {'type': 'image_url', 'image_url': {'url': data_url}},
+                {'type': 'text', 'text': prompt},
+            ],
+        }],
+        'temperature': temperature,
+        'top_p': 1.0,
+        'max_tokens': 8192,
+        'seed': 42,
+        'repetition_penalty': 1.05,
+        'no_repeat_ngram_size': 30,
+        'chat_template_kwargs': {'enable_thinking': False},
+    }
+    resp = requests.post(PEPPER_API, json=payload, timeout=PEPPER_PAGE_TIMEOUT)
+    resp.raise_for_status()
+    choice = resp.json()['choices'][0]
+    text = (choice.get('message') or {}).get('content') or ''
+    return text, choice.get('finish_reason')
+
+
+def pepper_ocr_page(img_path, prompt):
+    """면 1개 OCR: temp 0 우선. 비었거나 finish_reason=='length'면 temp 0.1로 1회 재시도."""
+    data_url = _pepper_data_url(img_path)
+    text, finish = _pepper_call_api(data_url, prompt, 0)
+    if text.strip() and finish != 'length':
+        return text, finish
+    text2, finish2 = _pepper_call_api(data_url, prompt, 0.1)
+    if len(text2) < len(text):
+        return text2, finish2
+    return text, finish
+
+
+def pepper_cache_pending(page_imgs, pepper_dir):
+    """이어하기 지원: pg_XXX.txt가 비어 있지 않게 저장된 면은 건너뜀."""
+    pending = []
+    for pg, _img in page_imgs:
+        p = os.path.join(pepper_dir, f'pg_{pg:03d}.txt')
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            continue
+        pending.append((pg, _img))
+    return pending
+
+
+def start_pepper_server(log_dir):
+    """llama-server(PepperOCR-VL, 포트 8090) 시작 → /health 200 대기 (최대 180초)."""
+    import urllib.request
+    for p in (LLAMA_SERVER, PEPPER_GGUF, PEPPER_MMPROJ):
+        if not os.path.isfile(p):
+            raise RuntimeError(f'PepperOCR-VL 파일 없음: {p}')
+    os.makedirs(log_dir, exist_ok=True)
+    ts = time.strftime('%Y%m%d_%H%M%S')
+    err_path = os.path.join(log_dir, f'llama-server_{ts}.err')
+    err_f = open(err_path, 'w', encoding='utf-8')
+    proc = subprocess.Popen(
+        [LLAMA_SERVER, '-m', PEPPER_GGUF, '--mmproj', PEPPER_MMPROJ,
+         '-ngl', '99', '-c', '16384', '--host', '127.0.0.1',
+         '--port', str(PEPPER_PORT), '--jinja', '--alias', 'pepperocr'],
+        stdout=err_f, stderr=subprocess.STDOUT,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    log(f'  llama-server PID={proc.pid} (포트 {PEPPER_PORT})')
+    t0 = time.time()
+    while time.time() - t0 < PEPPER_HEALTH_TIMEOUT:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f'llama-server 종료됨 (exit={proc.returncode}) — {err_path} 확인')
+        try:
+            with urllib.request.urlopen(
+                    f'http://127.0.0.1:{PEPPER_PORT}/health', timeout=5) as r:
+                if r.status == 200:
+                    log(f'  /health 200 확인 ({time.time() - t0:.1f}s)')
+                    return proc
+        except OSError:
+            pass
+        time.sleep(2)
+    raise RuntimeError(f'llama-server /health 200 실패 ({PEPPER_HEALTH_TIMEOUT}초) — {err_path}')
+
+
+def stop_pepper_server(proc):
+    """llama-server 종료 (잔존 시 force)."""
+    if proc is None:
+        return
+    import psutil
+    try:
+        p = psutil.Process(proc.pid)
+        p.terminate()
+        _gone, alive = psutil.wait_procs([p], timeout=10)
+        for a in alive:
+            a.kill()
+        psutil.wait_procs(alive, timeout=5)
+        log(f'  llama-server PID={proc.pid} 종료')
+    except (psutil.Error, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def run_pepper_phase(page_imgs, pepper_dir, log_dir, dry_run=False):
+    """Phase 1 (GPU): 로모 중지 → PepperOCR-VL 면 텍스트 → finally 로모 재기동.
+
+    - 로모는 1회 중지/복귀 (전 권 처리 기간 내내 GPU는 PepperOCR-VL 전용).
+    - 이어하기: 이미 저장된 면 스킵 → 재실행해도 중복 OCR 없음.
+    - dry_run: 로모/GPU 건드리지 않고 대상 면 수만 반환.
+    """
+    os.makedirs(pepper_dir, exist_ok=True)
+    pending = pepper_cache_pending(page_imgs, pepper_dir)
+    log(f'Phase 1 (PepperOCR-VL): 전체 {len(page_imgs)}면 '
+        f'· 처리 대상 {len(pending)}면 (이어하기 스킵 {len(page_imgs) - len(pending)}면)')
+    if dry_run:
+        return {'total': len(page_imgs), 'pending': len(pending), 'dry_run': True}
+    if not pending:
+        log('  처리 대상 없음 — 로모/GPU 생략')
+        return {'total': len(page_imgs), 'pending': 0, 'dry_run': False}
+
+    with open(PEPPER_PROMPT_PATH, encoding='utf-8') as f:
+        prompt = f.read().strip()
+
+    proc = None
+    try:
+        stop_lomo()
+        proc = start_pepper_server(log_dir)
+        done = 0
+        for i, (pg, img) in enumerate(pending, 1):
+            txt_path = os.path.join(pepper_dir, f'pg_{pg:03d}.txt')
+            try:
+                text, finish = with_retries(
+                    lambda: run_with_timeout(
+                        lambda: pepper_ocr_page(img, prompt),
+                        PEPPER_PAGE_TIMEOUT, f'Pepper 면 {pg}'),
+                    f'Pepper 면 {pg}')
+                tmp = txt_path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    f.write(text)
+                os.replace(tmp, txt_path)
+                done += 1
+                log(f'  [{i:03d}/{len(pending)}] 면 {pg}: {len(text)}자 finish={finish}')
+            except Exception as e:  # noqa: BLE001 — 면별 에러 격리, 다음 면 계속
+                log(f'  [{i:03d}/{len(pending)}] 면 {pg}: ERROR {e}')
+        log(f'Phase 1 완료: {done}/{len(pending)}면 OCR')
+        return {'total': len(page_imgs), 'pending': len(pending),
+                'done': done, 'dry_run': False}
+    finally:
+        # 로모 재기동은 예외와 무관하게 반드시 실행 (200/401 확인)
+        stop_pepper_server(proc)
+        restart_lomo()
+
+
+# ---------------------------------------------------------------------------
+# OCRia-nano BBox (CPU, LiteParse) — Phase 2 줄 좌표 + 폭주 가드
+# ---------------------------------------------------------------------------
+def ocria_extract_bbox(parser, img_path):
+    """면 1개 BBox 추출 (LiteParse get_page(1) 1-based 주의)."""
+    t0 = time.time()
+    result = parser.parse(img_path)
+    page = result.get_page(1)
+    dt = time.time() - t0
+    if page is None:
+        return {'seconds': round(dt, 2), 'lines': [], 'width': 0, 'height': 0,
+                'error': 'get_page(1) None'}
+    lines = [{'text': it.text, 'x': round(it.x, 1), 'y': round(it.y, 1),
+              'width': round(it.width, 1), 'height': round(it.height, 1)}
+             for it in page.text_items]
+    return {'seconds': round(dt, 2), 'lines': lines,
+            'width': round(page.width, 1), 'height': round(page.height, 1),
+            'error': None}
+
+
+def token_runaway(t):
+    """동일 토큰 비정상 반복 판정 (결정론적, CZUR 미사용 — P01-02-13)."""
+    toks = t.split()
+    n = len(toks)
+    if n < 30:
+        return False, None
+    c = Counter(toks)
+    tok, cnt = c.most_common(1)[0]
+    if cnt / n > 0.40:
+        return True, f'token_dominance:{tok[:24]}x{cnt}/{n}'
+    run = 1
+    for i in range(1, n):
+        if toks[i] == toks[i - 1]:
+            run += 1
+            if run > 8:
+                return True, f'consec_repeat:{toks[i][:24]}x{run}'
+        else:
+            run = 1
+    return False, None
+
+
+def run_bbox_phase(page_imgs, white_pgs, pepper_dir, bbox_cache_path, dry_run=False):
+    """Phase 2-a (CPU): OCRia-nano BBox 캐시 (이어하기) + 폭주 가드 판정.
+
+    반환: (cache, runaway_pages)
+    """
+    cache = {}
+    if os.path.isfile(bbox_cache_path):
+        try:
+            with open(bbox_cache_path, encoding='utf-8') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (json.JSONDecodeError, OSError) as e:
+            log(f'  (경고) BBox 캐시 로드 실패 — 새로 생성: {e}')
+
+    need = []
+    for pg, img in page_imgs:
+        if pg in white_pgs:
+            continue
+        cur = cache.get(str(pg))
+        if (not cur) or (not cur.get('lines')) or cur.get('error'):
+            need.append((pg, img))
+    log(f'Phase 2 BBox: 전체 {len(page_imgs)}면 · 순백 {len(white_pgs)}면 '
+        f'· OCRia 대상 {len(need)}면 (캐시 재사용 {len(page_imgs) - len(white_pgs) - len(need)}면)')
+    if dry_run:
+        return cache, []
+
+    if need:
+        from liteparse import LiteParse
+        parser = LiteParse(ocr_backend='ocria-nano', output_format='markdown',
+                           quiet=True)
+        try:
+            for i, (pg, img) in enumerate(need, 1):
+                try:
+                    cache[str(pg)] = with_retries(
+                        lambda: run_with_timeout(
+                            lambda: ocria_extract_bbox(parser, img),
+                            PAGE_TIMEOUT * 5, f'OCRia 면 {pg}'),
+                        f'OCRia 면 {pg}')
+                except Exception as e:  # noqa: BLE001
+                    cache[str(pg)] = {'seconds': 0, 'lines': [], 'width': 0,
+                                      'height': 0, 'error': str(e)}
+                    log(f'  [{i:03d}/{len(need)}] 면 {pg}: ERROR {e}')
+                    continue
+                if i % 20 == 0 or i == len(need):
+                    _save_json_atomic(bbox_cache_path, cache)
+                    log(f'  BBox 캐시 저장 {i}/{len(need)}')
+        finally:
+            try:
+                parser.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _save_json_atomic(bbox_cache_path, cache)
+
+    # 폭주 가드 (토큰 기반 — CZUR 텍스트 미사용)
+    runaway = []
+    for pg, _img in page_imgs:
+        if pg in white_pgs:
+            continue
+        ptxt = load_pepper_text(pepper_dir, pg)
+        pn = normalize_line(ptxt) if ptxt else ''
+        tr, _why = token_runaway(pn)
+        if tr:
+            runaway.append(pg)
+    if runaway:
+        log(f'  폭주 폴백 면: {len(runaway)}면 {runaway}')
+    return cache, runaway
+
+
+def _save_json_atomic(path, obj):
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# --run 잡 러너 (P01-02-13)
+# ---------------------------------------------------------------------------
+def book_name(kind, path):
+    """잡 → 책 이름 (res_ocr\\{yymmdd}\\<book> 폴더명)."""
+    if kind == 'image_zip':
+        return os.path.splitext(os.path.basename(path))[0]
+    if kind == 'pdf':
+        return os.path.splitext(os.path.basename(path))[0]
+    return os.path.basename(os.path.normpath(path))
+
+
+def list_dir_images(dir_path):
+    """폴더 잡: 1단계 이미지 파일 정렬 나열 (하위폴더 재귀는 zip 전용)."""
+    files = sorted(f for f in os.listdir(dir_path)
+                   if f.lower().endswith(IMG_EXTS))
+    return [(i + 1, os.path.join(dir_path, f)) for i, f in enumerate(files)]
+
+
+def prepare_job_images(kind, path, extract_dir):
+    """잡 → 면 이미지 목록 [(면번호, 경로), ...].
+
+    image_dir: 원본 폴더 직접 열람 (읽기 전용, 복사 없음).
+    image_zip: 임시 폴더에 재귀 해제 (하위폴더 포함, 처리 후 rmtree).
+    pdf:       면별 PNG 렌더 (임시 폴더, 처리 후 rmtree).
+    """
+    if kind == 'image_dir':
+        return list_dir_images(path), None
+    if kind == 'image_zip':
+        return extract_zip_pages(path, extract_dir), extract_dir
+    return extract_pdf_pages(path, extract_dir), extract_dir
+
+
+def move_original(kind, path, yymmdd, success):
+    """원본(.zip/.pdf/폴더)만 이동: 성공 → req_done\\{yymmdd}\\, 실패 → req_fail\\{yymmdd}\\."""
+    dest_parent = os.path.join(REQ_DONE if success else REQ_FAIL, yymmdd)
+    os.makedirs(dest_parent, exist_ok=True)
+    dest = os.path.join(dest_parent, os.path.basename(os.path.normpath(path)))
+    if os.path.exists(dest):
+        raise RuntimeError(f'이동 대상 이미 존재: {dest}')
+    shutil.move(path, dest)
+    log(f'  원본 이동: {path} → {dest}')
+    return dest
+
+
+def process_job(kind, path, yymmdd, dry_run=False):
+    """단일 잡 처리: 면 추출 → Phase 1(GPU) → Phase 2(CPU) → 검증 → 이동.
+
+    안전장치: ALL PASS 시에만 req_done 이동 / 실패 시 req_fail 이동(원본 보존).
+    임시 해제 폴더(_pages)는 성공·실패 무관 rmtree (finally).
+    반환: 결과 dict.
+    """
+    book = book_name(kind, path)
+    work_root = os.path.join(RES_OCR, yymmdd, book)
+    pepper_dir = os.path.join(work_root, '_pepper_cache')
+    bbox_cache_path = os.path.join(work_root, '_bbox_cache.json')
+    extract_dir = os.path.join(work_root, '_pages')
+    log_dir = os.path.join(work_root, '_logs')
+    out_pdf = os.path.join(work_root, f'{book}_byImg.pdf')
+    doc_id = f'DOC-{book}-{yymmdd}'
+    build_ver = 'run-v1-p010213'
+
+    log(f'=== 잡 시작 [{kind}] {book} ===')
+    if dry_run:
+        if kind == 'image_zip':
+            with zipfile.ZipFile(path) as zf:
+                n_img = sum(1 for n in zf.namelist()
+                            if n.lower().endswith(IMG_EXTS))
+            log(f'  [dry-run] zip 내부 이미지 {n_img}개 (재귀 추출 대상)')
+        elif kind == 'pdf':
+            import pypdfium2 as pdfium
+            pdf = pdfium.PdfDocument(path)
+            n = len(pdf)
+            pdf.close()
+            log(f'  [dry-run] PDF 면 렌더 대상 {n}면')
+        else:
+            log(f'  [dry-run] 폴더 이미지 {len(list_dir_images(path))}개')
+        log(f'  [dry-run] 산출: {work_root}')
+        log(f'  [dry-run] 이동 예정: req_done\\{yymmdd}\\ (ALL PASS 시) '
+            f'/ req_fail\\{yymmdd}\\ (실패 시)')
+        return {'book': book, 'kind': kind, 'dry_run': True, 'all_pass': None}
+
+    os.makedirs(work_root, exist_ok=True)
+    page_imgs = None
+    try:
+        # 0) 면 이미지 추출 (zip 하위폴더 재귀 / PDF 렌더)
+        page_imgs, _used_extract = prepare_job_images(kind, path, extract_dir)
+        if not page_imgs:
+            raise RuntimeError(f'면 이미지 없음: {path}')
+        log(f'면 추출 완료: {len(page_imgs)}면')
+
+        # 1) 순백 감지 (빌드 전 — 환각 가드)
+        white_pgs = [pg for pg, img in page_imgs if is_white(white_stats(img))]
+        log(f'순백 면: {len(white_pgs)}면 {white_pgs}')
+
+        # 2) Phase 1 (GPU): PepperOCR-VL 면 텍스트 (로모 1회 중지/복귀)
+        run_pepper_phase(page_imgs, pepper_dir, log_dir, dry_run=False)
+
+        # 3) Phase 2-a (CPU): OCRia-nano BBox + 폭주 가드
+        cache, runaway = run_bbox_phase(page_imgs, white_pgs, pepper_dir,
+                                        bbox_cache_path)
+
+        # 4) Phase 2-b (CPU): PDF 조립 (v2 역매핑 + 신규 정규화)
+        min_bytes = max(MIN_PDF_BYTES,
+                        RUN_MIN_BYTES_PER_PAGE * len(page_imgs))
+        stats = with_retries(
+            lambda: run_with_timeout(
+                lambda: build_pdf(page_imgs, out_pdf, cache, pepper_dir,
+                                  doc_id, build_ver, runaway_pages=set(runaway)),
+                JOB_TIMEOUT, 'PDF 조립'),
+            'PDF 조립')
+        log(f'조립 통계: {stats}')
+
+        # 5) 검증 (안전장치 ①: ALL PASS 판정)
+        checks, all_pass = verify_pdf(out_pdf, page_imgs, white_pgs,
+                                      doc_id, build_ver, min_bytes)
+        log(f'검증: all_pass={all_pass} pages={checks["pdf_pages"]} '
+            f'size={checks["pdf_size_bytes"]:,} white_zero={checks["white_zero_chars"]}')
+
+        # 6) 이동 (ALL PASS 시에만 req_done — 안전장치 ①)
+        dest = move_original(kind, path, yymmdd, success=all_pass)
+        _save_json_atomic(os.path.join(work_root, 'verify.json'),
+                          {'book': book, 'kind': kind, 'doc_id': doc_id,
+                           'pages': len(page_imgs), 'checks': checks,
+                           'all_pass': all_pass, 'moved_to': dest,
+                           'stats': stats,
+                           'white_pgs': white_pgs, 'runaway_pgs': runaway})
+        return {'book': book, 'kind': kind, 'all_pass': all_pass,
+                'checks': checks, 'moved_to': dest, 'pages': len(page_imgs)}
+    finally:
+        # 임시 해제 폴더는 성공·실패 무관 반드시 삭제
+        if os.path.isdir(extract_dir):
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            log(f'  임시 해제 폴더 삭제: {extract_dir}')
+
+
+def run_batch(limit=None, dry_run=False):
+    """--run 엔트리: discover_jobs → 잡별 process_job → 요약.
+
+    exit code: 전 잡 ALL PASS → 0 / 실패·예외 잡 1개 이상 → 2.
+    """
+    yymmdd = time.strftime('%y%m%d')
+    jobs = discover_jobs()
+    if limit is not None:
+        jobs = jobs[:limit]
+    log(f'--run{" (dry-run)" if dry_run else ""}: 발견된 작업 {len(jobs)}건 '
+        f'(limit={limit})')
+    if not jobs:
+        log('처리할 작업 없음 — 종료')
+        return 0
+    results = []
+    n_fail = 0
+    for i, (kind, path) in enumerate(jobs, 1):
+        log(f'--- 잡 {i}/{len(jobs)} ---')
+        try:
+            res = process_job(kind, path, yymmdd, dry_run=dry_run)
+            results.append(res)
+            if not dry_run and not res.get('all_pass'):
+                n_fail += 1
+        except Exception as e:  # noqa: BLE001 — 잡별 에러 격리, 다음 잡 계속
+            n_fail += 1
+            log(f'  잡 실패: {kind} {path}: {e}')
+            results.append({'book': book_name(kind, path), 'kind': kind,
+                            'all_pass': False, 'error': str(e)})
+            # 실패 시에도 원본을 req_fail로 보존 이동 (예외 후 잔재 방지)
+            if not dry_run and os.path.exists(path):
+                try:
+                    move_original(kind, path, yymmdd, success=False)
+                except Exception as e2:  # noqa: BLE001
+                    log(f'  req_fail 이동도 실패(원본 잔존): {e2}')
+    log('=== 요약 ===')
+    for r in results:
+        log(f'  [{r.get("kind")}] {r.get("book")}: '
+            f'all_pass={r.get("all_pass")}'
+            + (f' error={r.get("error")}' if r.get('error') else ''))
+    if dry_run:
+        log(f'dry-run 완료: {len(jobs)}건 (로모/GPU/원본 이동 없음)')
+        return 0
+    log(f'완료: ALL PASS {len(jobs) - n_fail}건 / 실패 {n_fail}건')
+    return 0 if n_fail == 0 else 2
 
 
 # ---------------------------------------------------------------------------
@@ -550,10 +1243,24 @@ def main():
         for kind, path in jobs:
             log(f'  [{kind}] {path}')
         sys.exit(0)
+    elif '--run' in args:
+        dry_run = '--dry-run' in args
+        limit = None
+        if '--limit' in args:
+            li = args.index('--limit')
+            try:
+                limit = int(args[li + 1])
+            except (IndexError, ValueError):
+                log(f'ERROR: --limit 뒤 정수 필요: {args}')
+                sys.exit(1)
+        sys.exit(run_batch(limit=limit, dry_run=dry_run))
     else:
-        log('사용법: nightly_batch.py [--smoke [--keep] | --discover]')
+        log('사용법: nightly_batch.py [--smoke [--keep] | --discover'
+            ' | --run [--limit N] [--dry-run]]')
         log('  --smoke    : 대표 5면 스모크 테스트 (캐시 재사용, 원본 무변경)')
         log('  --discover : req_image/req_pdf 신규 작업 스캔 (읽기 전용)')
+        log('  --run      : 실전 러너 — 2단계 시분할 (로모 시분할 + GPU/CPU)')
+        log('               [--limit N] 잡 수 제한 · [--dry-run] 계획만 출력')
         sys.exit(0)
 
 
