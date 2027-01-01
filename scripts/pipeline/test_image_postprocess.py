@@ -35,6 +35,7 @@ from image_postprocess import (  # noqa: E402
     postprocess_page_image, compute_canvas_size, normalize_to_canvas,
     transform_bbox, SAFE_MARGIN_PX,
 )
+import image_postprocess as ip  # noqa: E402  (P01-02-17-01: 내부 참조 비교용)
 import nightly_batch as nb  # noqa: E402
 
 
@@ -146,6 +147,61 @@ def _shadow_on_yellowed(w=400, h=560, shadow_top=50):
         v = 60 + 120 * (d / shadow_top)
         arr[d, :, :] = v
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode='RGB')
+
+
+def _text_page(w=600, h=900, row_h=6, gap=100, ink_val=30, bg_base=200,
+               width_frac=(0.6, 0.9), seed=123, noise=4, yellowed=True):
+    """P01-02-17-01: 잉크 면적 제어 합성 텍스트 면 (누런 배경 + 조명 그라데이션).
+
+    잉크 면적 비율 ≈ (row_h/(row_h+gap)) × width_frac 평균 × (사용가능_h/h).
+    row_h=6, gap=100 → 약 4% (3~5% 목표). row_h=4, gap=440 → 약 0.7%
+    (323면 유사 희소 잉크 — 구버전 lo=p1.5 배경 점프 결함 재현).
+    누런 배경 + 좌상단 밝고 우하단 어두운 조명 그라데이션 → auto 보정 대상
+    (bright_ratio < 0.6, illum_spread > 12 — skip_uniform 회피).
+    """
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    if yellowed:
+        arr = np.stack([
+            bg_base + 14 - 34 * (x / w) - 22 * (y / h),
+            bg_base + 6 - 32 * (x / w) - 20 * (y / h),
+            bg_base - 8 - 28 * (x / w) - 16 * (y / h),
+        ], axis=2)
+    else:
+        arr = np.full((h, w, 3), float(bg_base), dtype=np.float32)
+        arr = arr - 20 * (y / h)  # 세로 조명 그라데이션 (spread 확보)
+    arr = arr + rng.normal(0, noise, arr.shape)
+    yy = 30
+    while yy < h - 30:
+        width = int(w * (width_frac[0]
+                         + (width_frac[1] - width_frac[0]) * rng.random()))
+        arr[yy:yy + row_h, 30:30 + width, :] = ink_val
+        yy += row_h + gap
+    arr = np.clip(arr, 0, 255)
+    return Image.fromarray(arr.astype(np.uint8), mode='RGB')
+
+
+def _divide_lum(img):
+    """v1 참조 휘도: enhance_paper divide-only (스트레치 없음) 결과 휘도.
+
+    P01-02-17-01 회귀 비교 기준 — enhance_paper(auto)의 divide 단계와
+    동일한 배경지도·게인 공식을 직접 적용한다.
+    """
+    arr = ip._as_rgb_array(img)
+    gray = ip._gray_of(arr)
+    h, w = gray.shape
+    radius = max(15, min(h, w) // 12)
+    bg = ip._background_map(gray, radius)
+    out = np.clip(ip._divide_by_background(arr, bg), 0.0, 255.0)
+    return ip._gray_of(out)
+
+
+def _ink_stats(lum, ink_mask):
+    """잉크 픽셀 (ink_mask) 휘도 통계 (p1, mean)."""
+    if ink_mask.sum() == 0:
+        return None, None
+    return (float(np.percentile(lum[ink_mask], 1)),
+            float(lum[ink_mask].mean()))
 
 
 class TestEnhancePaper(unittest.TestCase):
@@ -416,6 +472,141 @@ class TestEnhancePaperV2(unittest.TestCase):
         out, info = enhance_paper(img, mode='off')
         self.assertIs(out, img)
         self.assertEqual(info['metrics'], {})
+
+
+class TestStretchInkPreservation01(unittest.TestCase):
+    """P01-02-17-01: auto 스트레치 본문 획 보존 회귀.
+
+    결함: lo=p1.5(전체 면적) → 잉크가 면적 1.5% 미만이면 lo가 배경 근처로
+    튐 → lum<lo 획이 lo(배경 휘도)로 끌어올려짐(323면 lo=232.8, 잉크
+    p1 2.4→127.7). 수정: lo=Otsu 잉크 하단 + lum<=lo 원본 보존.
+    검증: (a) 잉크 p1/mean이 v1(divide)보다 밝아지지 않음 (b) 배경 중앙값
+    상승 (c) frac>=250 과도하지 않음(획 유실 가드).
+    """
+
+    def _auto_and_v1(self, img):
+        """(auto 최종 휘도, v1 divide 참조 휘도, 잉크 마스크, info)."""
+        gray = ip._gray_of(ip._as_rgb_array(img))
+        ink_mask = gray < 128
+        lum_v1 = _divide_lum(img)
+        out, info = enhance_paper(img, mode='auto')
+        lum_v2 = np.asarray(out.convert('L'), dtype=np.float32)
+        return lum_v2, lum_v1, ink_mask, info
+
+    def test_sparse_ink_stretch_preserves_ink_direct(self):
+        """_soft_white_stretch 직접: 희소 잉크 + 중간톤 배경 (323면 유사 분포).
+
+        구버전 결함 결정론적 재현: 잉크 1% < 1.5% → lo=p1.5(전체)가 배경
+        (~190)으로 점프 → lum<lo 잉크가 190으로 끌어올려짐(밝아짐). 수정 후
+        lo=Otsu 잉크 하단(~0) + lum<=lo 보존 → 잉크 어둡거나 같음.
+        (합성 파이프라인 면은 divide 후 배경 균일 백화로 white_ratio>0.85
+        스킵될 수 있어 스트레치 함수를 직접 검증한다.)
+
+        분포: 잉크 1%(0~25) + 중간톤 30%(190~230) + 흰 69%(245~255) —
+        이봉분양으로 Otsu가 잉크를 정확히 분리, white_ratio<0.85(스트레치 적용).
+        """
+        rng = np.random.default_rng(99)
+        n = 200000
+        n_ink = int(n * 0.01)
+        n_mid = int(n * 0.30)
+        n_white = n - n_ink - n_mid
+        lum = np.concatenate([
+            rng.uniform(0, 25, n_ink),       # 잉크 1% (타이트, 어두움)
+            rng.uniform(190, 230, n_mid),    # 중간톤 30%
+            rng.uniform(245, 255, n_white),  # 흰 69%
+        ]).astype(np.float32)
+        rng.shuffle(lum)
+        lum = lum.reshape(400, 500)  # 2D (H, W) — _soft_white_stretch 입력 형식
+        arr = np.stack([lum, lum, lum], axis=2)  # (H, W, 3) 회색 RGB
+        lum_v1 = lum.copy()  # v1 참조 = divide 결과 (스트레치 전)
+        ink_mask = lum_v1 < 128
+        self.assertLess(float(ink_mask.mean()), 0.015)  # 희소 잉크 확인
+        # 스트레치 적용 확인 (스킵 조건 아님)
+        stretched, sinfo = ip._soft_white_stretch(arr, lum_v1)
+        self.assertIsNotNone(stretched)
+        lum_v2 = ip._gray_of(np.clip(stretched, 0.0, 255.0))
+        v1_p1 = float(np.percentile(lum_v1[ink_mask], 1))
+        v2_p1 = float(np.percentile(lum_v2[ink_mask], 1))
+        v1_mean = float(lum_v1[ink_mask].mean())
+        v2_mean = float(lum_v2[ink_mask].mean())
+        # (a) 잉크 p1/mean이 v1보다 밝아지지 않음 (같거나 더 어둡게)
+        self.assertLessEqual(v2_p1, v1_p1 + 1.0)
+        self.assertLessEqual(v2_mean, v1_mean + 1.0)
+        # 구버전 결함 직접 검증: 잉크가 배경(~190)으로 끌어올려지지 않음.
+        #   구버전 lo=p1.5(~190) → 잉크 190화 → v2_p1≈190 (실패).
+        #   수정 lo=Otsu 잉크 하단(~0) → 잉크 보존 → v2_p1 < 100 (성공).
+        self.assertLess(v2_p1, 100.0)
+        # 결함 조건 확인: p1.5(배경 점프 값)가 lo(잉크 하단)보다 훨씬 큼
+        p15 = float(np.percentile(lum_v1, 1.5))
+        self.assertGreater(p15, sinfo['lo'] + 50.0)
+        # 배경은 255 쪽으로 (배경 중앙값 상승)
+        bg_mask = ~ink_mask
+        self.assertGreater(float(np.median(lum_v2[bg_mask])),
+                           float(np.median(lum_v1[bg_mask])))
+
+    def test_text_page_3to5pct_ink_preserved(self):
+        """글자 면적 3~5% 합성 면: 잉크 보존 + 배경 상승 + frac>=250 가드."""
+        # row_h=6, gap=100 → 잉크 ~4% (3~5% 목표)
+        img = _text_page(w=600, h=900, row_h=6, gap=100, ink_val=30,
+                         bg_base=200, seed=123)
+        lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img)
+        self.assertEqual(info['action'], 'applied')
+        ink_frac = float(ink_mask.mean())
+        self.assertGreaterEqual(ink_frac, 0.02)   # ~4% (허용 범위 2~6%)
+        self.assertLessEqual(ink_frac, 0.06)
+        v1_p1, v1_mean = _ink_stats(lum_v1, ink_mask)
+        v2_p1, v2_mean = _ink_stats(lum_v2, ink_mask)
+        # (a) 잉크 보존
+        self.assertLessEqual(v2_p1, v1_p1 + 1.0)
+        self.assertLessEqual(v2_mean, v1_mean + 1.0)
+        # (b) 배경 중앙값: 스트레치가 배경을 어둡게 하지 않고 흰(>=248) 수렴
+        h = lum_v2.shape[0]
+        bg_v1 = float(np.median(lum_v1[:int(h * 0.15), :]))
+        bg_v2 = float(np.median(lum_v2[:int(h * 0.15), :]))
+        self.assertGreaterEqual(bg_v2, bg_v1 - 1.0)  # 배경 감소 없음
+        self.assertGreaterEqual(bg_v2, 248)          # 흰 수렴
+        # (c) frac>=250 과도하지 않음 (획 유실 가드)
+        self.assertLess(float((lum_v2 >= 250).mean()), 0.99)
+
+    def test_low_sat_photo_ink_preserved(self):
+        """저채도 촬영본 유사(누런 배경 + 조명 그라데이션): 잉크 보존 + 배경 흰 수렴."""
+        # row_h=7, gap=120 → 잉크 ~4%, 누런 배경 (chroma < skip_color 임계)
+        img = _text_page(w=600, h=900, row_h=7, gap=120, ink_val=30,
+                         bg_base=200, seed=7, yellowed=True)
+        lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img)
+        self.assertEqual(info['action'], 'applied')
+        v1_p1, v1_mean = _ink_stats(lum_v1, ink_mask)
+        v2_p1, v2_mean = _ink_stats(lum_v2, ink_mask)
+        # (a) 잉크 보존
+        self.assertLessEqual(v2_p1, v1_p1 + 1.0)
+        self.assertLessEqual(v2_mean, v1_mean + 1.0)
+        # (b) 배경 중앙값: 감소 없음 + 흰 수렴
+        h = lum_v2.shape[0]
+        bg_v1 = float(np.median(lum_v1[:int(h * 0.15), :]))
+        bg_v2 = float(np.median(lum_v2[:int(h * 0.15), :]))
+        self.assertGreaterEqual(bg_v2, bg_v1 - 1.0)
+        self.assertGreaterEqual(bg_v2, 248)
+
+    def test_before_after_metrics_use_original_and_final(self):
+        """before=원본(divide 전) 휘도, after=최종 결과 + 최종 배경 중앙값.
+
+        P01-02-17-01 메트릭 정정: 구현은 before=divide후, bg_med=전후 동일값
+        이라 '전/후' 표가 아님. 수정 후 before=원본, after=최종+최종배경.
+        """
+        img = _text_page(w=600, h=900, row_h=6, gap=100, seed=123)
+        out, info = enhance_paper(img, mode='auto')
+        m = info['metrics']
+        gray = ip._gray_of(ip._as_rgb_array(img))
+        # before p50 ≈ 원본 휘도 p50 (divide 전)
+        self.assertAlmostEqual(m['before']['p50'],
+                               float(np.percentile(gray, 50)), delta=1.0)
+        # after p50 ≈ 최종 결과 p50
+        lum_final = np.asarray(out.convert('L'), dtype=np.float32)
+        self.assertAlmostEqual(m['after']['p50'],
+                               float(np.percentile(lum_final, 50)), delta=1.0)
+        # bg_med: before=원본 배경 조명맵 중앙값, after=최종 배경 중앙값(재계산)
+        #   누런 면 → 배경 백화로 before < after
+        self.assertLess(m['before']['bg_med'], m['after']['bg_med'])
 
 
 class TestPostprocessOrderV2(unittest.TestCase):
