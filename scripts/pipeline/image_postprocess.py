@@ -1,0 +1,396 @@
+# -*- coding: utf-8 -*-
+r"""image_postprocess.py — 스캔 이미지 후처리 (P01-02-16 · 이슈 #41 1차 프로토타입).
+
+순수 CPU 결정론적 로직 (Pillow + NumPy만 사용 — GPU/LLM 없음):
+  - enhance_paper()          : 흰종이 보정 — 배경 조명 맵 추정 → 원본 ÷ 배경지도 × 255
+  - mask_border_shadow()     : 동적 그림자·검은 띠 마스킹 — BBox + 20px 하드 보호선,
+                               #FFFFFF 흰색 마스킹 (크롭 없음 → BBox 좌표 오차 0%)
+  - estimate_skew_deg()      : 면 기울기 측정 (분석 보고서 기록용 — 보정 미적용)
+  - backup_with_old_version(): _old-YYMMDD.NO 리네임 백업 (덮어쓰기 방지)
+
+설계 원칙:
+  - auto 판정 안전장치: 표지·전면 컬러 사진 면 스킵 / 이미 균일한 최근 스캔본 생략 /
+    오래된 촬영본 본문 면만 보정 적용.
+  - off는 원본 무변경, strong은 자동 판정 없는 명시적 강보정.
+  - OCR(GPU) 재실행 없음 — 기존 _pepper_cache / _bbox_cache.json 재사용 전제.
+"""
+import os
+import time
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+# ---------------------------------------------------------------------------
+# 모드 / 상수 (결정론적 임계값)
+# ---------------------------------------------------------------------------
+ENHANCE_MODES = ('off', 'auto', 'strong')
+TRIM_MODES = ('off', 'auto')
+
+# 흰종이 보정 auto 판정 임계값
+COLOR_RATIO_SKIP = 0.12     # 컬러 화소 비율 >= 12% → 표지·컬러 사진 면 스킵
+BRIGHT_RATIO_SKIP = 0.60    # 밝은 배경 비율 >= 60% → 균일 스캔 후보
+BG_MED_SKIP = 240.0         # 배경 중앙값 >= 240 → 이미 균일한 최근 스캔본
+ILLUM_SPREAD_SKIP = 8.0     # 배경 p95-p5 <= 8 → 조명 균일
+ILLUM_SPREAD_SKIP2 = 12.0   # 밝은 배경 비율 경로용 조명 균일 상한
+BG_FLOOR = 40.0             # 배경지도 하한 (나눗셈 폭주 방지)
+CHROMA_THRESHOLD = 30       # 컬러 화소 판정 (max(R,G,B)-min(R,G,B) >= 30)
+BRIGHT_LUM = 240            # 밝은 배경 화소 판정 (휘도 >= 240)
+
+# 그림자 마스킹
+SAFE_MARGIN_PX = 20         # BBox 하드 보호선 (최소 안전 여백)
+MAX_SCAN_PX = 120           # 그림자 스캔 최대 깊이 (여유)
+TIGHT_SCAN_PX = 40          # 그림자 스캔 타이트 깊이
+SHADOW_DELTA = 25.0         # 그림자 판정: 면 기준 휘도 대비 -25
+BLACK_ABS = 140.0           # 검은 띠 절대 판정: 밴드 평균 휘도 < 140
+SHADOW_MIN_RUN = 3          # 그림자 판정 최소 연속 밴드 수 (노이즈 방지)
+
+# 기울기 측정
+SKEW_MAX_SIDE = 800         # 측정 전 다운스케일 장변
+SKEW_ANGLE_RANGE = 10.0     # 후보 각도 범위 ±10도
+SKEW_ANGLE_STEP = 0.5       # 후보 각도 단계
+
+# 백업
+BACKUP_TAG_RE_TEMPLATE = '_old-{yymmdd}'
+
+
+# ---------------------------------------------------------------------------
+# 내부 유틸
+# ---------------------------------------------------------------------------
+def _as_rgb_array(img):
+    """PIL Image → float32 RGB 배열 (H, W, 3)."""
+    if not isinstance(img, Image.Image):
+        raise TypeError(f'img는 PIL.Image여야 함: {type(img).__name__}')
+    return np.asarray(img.convert('RGB'), dtype=np.float32)
+
+
+def _gray_of(arr):
+    """RGB float32 배열 → 휘도 (가중 평균)."""
+    return (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2])
+
+
+def _background_map(gray, radius):
+    """큰 커널 Gaussian blur → 배경 조명 맵 (텍스트는 큰 반경에 희석)."""
+    im = Image.fromarray(np.clip(gray, 0, 255).astype(np.uint8), mode='L')
+    bg = im.filter(ImageFilter.GaussianBlur(radius=radius))
+    return np.asarray(bg, dtype=np.float32)
+
+
+def _paper_metrics(arr, gray, bg):
+    """auto 판정용 면 지표 (결정론적)."""
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    color_ratio = float((chroma >= CHROMA_THRESHOLD).mean())
+    bright_ratio = float((gray >= BRIGHT_LUM).mean())
+    bg_med = float(np.median(bg))
+    bg_p95 = float(np.percentile(bg, 95))
+    bg_p5 = float(np.percentile(bg, 5))
+    return {
+        'color_ratio': round(color_ratio, 4),
+        'bright_ratio': round(bright_ratio, 4),
+        'bg_med': round(bg_med, 1),
+        'illum_spread': round(bg_p95 - bg_p5, 1),
+    }
+
+
+def _auto_enhance_action(m):
+    """auto 모드 판정: applied / skip_color / skip_uniform."""
+    if m['color_ratio'] >= COLOR_RATIO_SKIP:
+        return 'skip_color'
+    if m['bg_med'] >= BG_MED_SKIP and m['illum_spread'] <= ILLUM_SPREAD_SKIP:
+        return 'skip_uniform'
+    if (m['bright_ratio'] >= BRIGHT_RATIO_SKIP
+            and m['illum_spread'] <= ILLUM_SPREAD_SKIP2):
+        return 'skip_uniform'
+    return 'applied'
+
+
+def _divide_by_background(arr, bg):
+    """원본 ÷ 배경지도 × 255 — 채널별 곱셈 게인 (컬러 비율 보존)."""
+    bg = np.maximum(bg, BG_FLOOR)
+    gain = (255.0 / bg)[:, :, None]
+    return arr * gain
+
+
+def _strong_whiten(arr):
+    """strong 모드: 순백화 레벨 스트레치 (p1~p99 → 0~255)."""
+    lo = float(np.percentile(arr, 1))
+    hi = float(np.percentile(arr, 99))
+    if hi - lo < 1.0:
+        return arr
+    return (arr - lo) * (255.0 / (hi - lo))
+
+
+# ---------------------------------------------------------------------------
+# 1. 흰종이 보정
+# ---------------------------------------------------------------------------
+def enhance_paper(img, mode='auto'):
+    """흰종이 보정 — 배경 조명 맵 추정 후 원본 ÷ 배경지도 × 255 정규화.
+
+    인자:
+      img  : PIL.Image (RGB/L 어느 쪽이든 무관)
+      mode : 'off'   — 원본 무변경 (동일 객체 반환)
+             'auto'  — 자동 판정: 표지·컬러 사진 면 스킵, 균일 스캔 생략,
+                       오래된 촬영본 본문 면만 보정 적용
+             'strong' — 자동 판정 없는 명시적 강보정 (정규화 + 순백화 스트레치)
+
+    반환: (out_img, info)
+      out_img : PIL.Image (off면 입력과 동일 객체)
+      info    : {'mode', 'action', 'metrics'}
+                action: 'applied' | 'skip_color' | 'skip_uniform' | 'off'
+    """
+    if mode not in ENHANCE_MODES:
+        raise ValueError(f'enhance_paper mode 오류: {mode!r} (허용: {ENHANCE_MODES})')
+    if mode == 'off':
+        return img, {'mode': mode, 'action': 'off', 'metrics': {}}
+
+    arr = _as_rgb_array(img)
+    gray = _gray_of(arr)
+    h, w = gray.shape
+    radius = max(15, min(h, w) // 12)
+    bg = _background_map(gray, radius)
+    metrics = _paper_metrics(arr, gray, bg)
+
+    if mode == 'auto':
+        action = _auto_enhance_action(metrics)
+        if action != 'applied':
+            return img, {'mode': mode, 'action': action, 'metrics': metrics}
+    else:  # strong
+        action = 'applied'
+
+    out = _divide_by_background(arr, bg)
+    if mode == 'strong':
+        out = _strong_whiten(out)
+    out_img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode='RGB')
+    return out_img, {'mode': mode, 'action': action, 'metrics': metrics}
+
+
+# ---------------------------------------------------------------------------
+# 2. 동적 그림자 마스킹
+# ---------------------------------------------------------------------------
+def bbox_bounds_from_cache(cache_entry):
+    """_bbox_cache.json 면 항목 → 텍스트 외곽 (min_x, min_y, max_x, max_y).
+
+    캐시 좌표계 (면별 width/height 공간) 기준. 줄이 없으면 None.
+    """
+    lines = (cache_entry or {}).get('lines') or []
+    if not lines:
+        return None
+    xs0 = [l['x'] for l in lines]
+    ys0 = [l['y'] for l in lines]
+    xs1 = [l['x'] + l['width'] for l in lines]
+    ys1 = [l['y'] + l['height'] for l in lines]
+    return (min(xs0), min(ys0), max(xs1), max(ys1))
+
+
+def scale_bounds(bounds, src_w, src_h, dst_w, dst_h):
+    """캐시 좌표계 외곽 → 이미지 픽스 좌표계 등방 스케일.
+
+    src_w/src_h: 캐시 면 크기, dst_w/dst_h: 이미지 픽스 크기.
+    """
+    if not bounds:
+        return None
+    sx = dst_w / src_w
+    sy = dst_h / src_h
+    x0, y0, x1, y1 = bounds
+    return (x0 * sx, y0 * sy, x1 * sx, y1 * sy)
+
+
+def _band_stats(gray, side, depth):
+    """한쪽 면 depth 밴드의 (평균, 표준편차). side: top/bottom/left/right."""
+    if side == 'top':
+        band = gray[depth, :]
+    elif side == 'bottom':
+        band = gray[gray.shape[0] - 1 - depth, :]
+    elif side == 'left':
+        band = gray[:, depth]
+    else:  # right
+        band = gray[:, gray.shape[1] - 1 - depth]
+    if band.size == 0:
+        return 255.0, 0.0
+    return float(band.mean()), float(band.std())
+
+
+def _shadow_depth(gray, side, protect_limit, ref_lum):
+    """한쪽 면 그림자 깊이 (px): 가장자리부터 연속 어두운 밴드 수.
+
+    protect_limit: 스캔 상한 (보호선까지 — 그 이상은 스캔 금지).
+    ref_lum: 면 기준 휘도 (중앙부 중앙값). 밴드 평균이 ref - SHADOW_DELTA
+    미만이거나 BLACK_ABS 미만이면 어두운 밴드로 판정.
+    """
+    limit = min(MAX_SCAN_PX, protect_limit)
+    run = 0
+    for d in range(limit):
+        mean, _std = _band_stats(gray, side, d)
+        dark = (mean < ref_lum - SHADOW_DELTA) or (mean < BLACK_ABS)
+        if dark:
+            run += 1
+        else:
+            break
+    if run < SHADOW_MIN_RUN:
+        return 0
+    return run
+
+
+def mask_border_shadow(img, bbox_bounds, mode='auto'):
+    """동적 그림자·검은 띠 흰색 마스킹 (크롭 없음 — 이미지 크기 불변).
+
+    인자:
+      img         : PIL.Image
+      bbox_bounds : (min_x, min_y, max_x, max_y) — 이미지 픽스 좌표계 텍스트 외곽.
+                    (캐시 좌표계면 scale_bounds()로 변환 후 전달)
+      mode        : 'off' — 원본 무변경 / 'auto' — 동적 검출 마스킹
+
+    동작:
+      - bbox 외곽 + SAFE_MARGIN_PX(20px) 하드 보호선: 보호선 안쪽은 절대 건드리지 않음.
+      - 상하좌우 바깥쪽에서 안쪽으로 0~MAX_SCAN_PX(120px) 범위 밝기/표준편차 기반
+        그림자·검은 띠 검출 (타이트 0~40px, 여유 최대 120px).
+      - 검출된 띠를 #FFFFFF 흰색으로 마스킹 → BBox 좌표 오차 0% 유지.
+
+    반환: (out_img, info)
+      info: {'mode', 'action', 'sides': {'top','bottom','left','right'},
+             'protected': (x0,y0,x1,y1), 'ref_lum'}
+    """
+    if mode not in TRIM_MODES:
+        raise ValueError(f'mask_border_shadow mode 오류: {mode!r} (허용: {TRIM_MODES})')
+    if mode == 'off':
+        return img, {'mode': mode, 'action': 'off',
+                     'sides': {'top': 0, 'bottom': 0, 'left': 0, 'right': 0},
+                     'protected': None, 'ref_lum': None}
+
+    arr = _as_rgb_array(img)
+    gray = _gray_of(arr)
+    h, w = gray.shape
+
+    # 보호선: bbox 외곽 + 20px 확장, 이미지 클리프
+    if bbox_bounds:
+        x0, y0, x1, y1 = bbox_bounds
+        px0 = max(0, int(np.floor(x0)) - SAFE_MARGIN_PX)
+        py0 = max(0, int(np.floor(y0)) - SAFE_MARGIN_PX)
+        px1 = min(w, int(np.ceil(x1)) + SAFE_MARGIN_PX)
+        py1 = min(h, int(np.ceil(y1)) + SAFE_MARGIN_PX)
+    else:
+        px0, py0, px1, py1 = 0, 0, w, h
+
+    # 면 기준 휘도: 중앙 50% 영역 중앙값 (robust)
+    cy0, cy1 = h // 4, max(h // 4 + 1, 3 * h // 4)
+    cx0, cx1 = w // 4, max(w // 4 + 1, 3 * w // 4)
+    ref_lum = float(np.median(gray[cy0:cy1, cx0:cx1]))
+
+    # 각 면 스캔 상한 = 보호선까지 거리 (보호선 침범 금지)
+    limits = {
+        'top': py0,
+        'bottom': h - py1,
+        'left': px0,
+        'right': w - px1,
+    }
+    sides = {}
+    for side in ('top', 'bottom', 'left', 'right'):
+        sides[side] = _shadow_depth(gray, side, limits[side], ref_lum)
+
+    if not any(sides.values()):
+        return img, {'mode': mode, 'action': 'no_shadow', 'sides': sides,
+                     'protected': (px0, py0, px1, py1), 'ref_lum': round(ref_lum, 1)}
+
+    # 흰색 마스킹 (크롭 없음 — 이미지 크기 불변).
+    # 밴드는 보호선 바깥으로만 제한되므로 보호선 안쪽은 구조적으로 불변.
+    out = arr.copy()
+    if sides['top'] > 0:
+        out[:sides['top'], :, :] = 255.0
+    if sides['bottom'] > 0:
+        out[h - sides['bottom']:, :, :] = 255.0
+    if sides['left'] > 0:
+        out[:, :sides['left'], :] = 255.0
+    if sides['right'] > 0:
+        out[:, w - sides['right']:, :] = 255.0
+    out_img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode='RGB')
+    return out_img, {'mode': mode, 'action': 'applied', 'sides': sides,
+                     'protected': (px0, py0, px1, py1),
+                     'ref_lum': round(ref_lum, 1)}
+
+
+# ---------------------------------------------------------------------------
+# 3. 기울기 측정 (분석 보고서 기록용 — 보정 미적용)
+# ---------------------------------------------------------------------------
+def _otsu_threshold(gray_u8):
+    """Otsu 이진화 임계값 (결정론적, 256-bin 히스토그램)."""
+    hist = np.bincount(gray_u8.ravel(), minlength=256).astype(np.float64)
+    total = gray_u8.size
+    if total == 0:
+        return 128
+    prob = hist / total
+    omega = np.cumsum(prob)
+    mu = np.cumsum(prob * np.arange(256))
+    mu_t = mu[-1]
+    denom = omega * (1.0 - omega)
+    valid = denom > 1e-12
+    if not valid.any():
+        return 128
+    sigma_b = np.where(valid, (mu_t * omega - mu) ** 2 / np.where(valid, denom, 1.0), 0.0)
+    return int(np.argmax(sigma_b))
+
+
+def estimate_skew_deg(img):
+    """면 기울기 각도 측정 (도, 반시계 방향 양수) — 측정 전용, 보정 미적용.
+
+    방법: 장변 800px 다운스케일 → Otsu 이진화 → 후보 각도(-10~+10도, 0.5도
+    단계)별 회전 후 행 투영 프로파일 분산 최대화 (projection profile deskew).
+    텍스트 줄이 수평이 되는 회전각 θ*를 찾고 skew_deg = -θ* 로 반환.
+
+    반환: float (각도). 텍스트가 없으면 0.0.
+    """
+    if not isinstance(img, Image.Image):
+        raise TypeError(f'img는 PIL.Image여야 함: {type(img).__name__}')
+    im = img.convert('L')
+    w, h = im.size
+    scale = SKEW_MAX_SIDE / max(w, h)
+    if scale < 1.0:
+        im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))),
+                       Image.LANCZOS)
+    g = np.asarray(im, dtype=np.uint8)
+    thr = _otsu_threshold(g)
+    binary = (g < thr).astype(np.float32)  # 텍스트(어두움)=1
+    if binary.sum() < 50:
+        return 0.0  # 텍스트 없음 — 기울기 정의 불가
+
+    best_theta = 0.0
+    best_score = -1.0
+    angles = np.arange(-SKEW_ANGLE_RANGE, SKEW_ANGLE_RANGE + 1e-9,
+                       SKEW_ANGLE_STEP)
+    for theta in angles:
+        rot = im.rotate(float(theta), fillcolor=255, resample=Image.BILINEAR)
+        r = np.asarray(rot, dtype=np.uint8)
+        b = (r < thr).astype(np.float32)
+        profile = b.sum(axis=1)  # 행 투영 프로파일
+        score = float(profile.var())
+        if score > best_score:
+            best_score = score
+            best_theta = float(theta)
+    return round(-best_theta, 2)
+
+
+# ---------------------------------------------------------------------------
+# 4. _old-YYMMDD.NO 리네임 백업
+# ---------------------------------------------------------------------------
+def backup_with_old_version(path):
+    """기존 파일을 <stem>_old-YYMMDD.NO<ext>로 리네임 백업 (덮어쓰기 방지).
+
+    예: foo_byImg.pdf → foo_byImg_old-270101.01.pdf
+        같은 날 중복 시 .02, .03 … 자동 증가 (존재하는 이름 건너뜀).
+
+    반환: 백업 경로 (str). path가 없으면 None (백업할 파일 없음).
+    """
+    if not os.path.isfile(path):
+        return None
+    directory = os.path.dirname(path) or '.'
+    stem, ext = os.path.splitext(os.path.basename(path))
+    yymmdd = time.strftime('%y%m%d')
+    tag = f'{stem}_old-{yymmdd}'
+    no = 1
+    while True:
+        candidate = os.path.join(directory, f'{tag}.{no:02d}{ext}')
+        if not os.path.exists(candidate):
+            break
+        no += 1
+        if no > 999:
+            raise RuntimeError(f'백업 번호 고갈: {path}')
+    os.rename(path, candidate)
+    return candidate

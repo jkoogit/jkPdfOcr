@@ -27,6 +27,11 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from text_normalize import normalize_line, pepper_plain_lines, join_orphan_context  # noqa: E402
+from image_postprocess import (  # noqa: E402
+    enhance_paper, mask_border_shadow, estimate_skew_deg,
+    backup_with_old_version, bbox_bounds_from_cache, scale_bounds,
+    ENHANCE_MODES, TRIM_MODES,
+)
 
 sys.stdout.reconfigure(encoding='utf-8')
 
@@ -343,8 +348,60 @@ def load_pepper_text(pepper_dir, pg):
     return open(p, encoding='utf-8').read() if os.path.isfile(p) else ''
 
 
+def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
+                      post_stats=None):
+    """면 이미지 후처리: enhance_paper(흰종이 보정) + mask_border_shadow(그림자).
+
+    반환: reportlab drawImage 용 드로어블 (PIL.Image 또는 원본 경로 str).
+    두 모드 모두 off면 원본 경로를 그대로 반환 (기존 동작 보존 — P01-02-16 호환).
+
+    enhance → trim 순서 적용 (보정 후 그림자 마스킹). trim 은 _bbox_cache.json
+    텍스트 외곽을 이미지 픽스 좌표로 스케일해 BBox+20px 하드 보호선을 보장.
+    """
+    if enhance_mode == 'off' and trim_mode == 'off':
+        return img_path
+    import io
+    from PIL import Image as _PILImage
+    from reportlab.lib.utils import ImageReader
+    pil = _PILImage.open(img_path)
+    if enhance_mode != 'off':
+        pil, einfo = enhance_paper(pil, enhance_mode)
+        if post_stats is not None:
+            enh = post_stats.setdefault('enhance', {})
+            enh[einfo['action']] = enh.get(einfo['action'], 0) + 1
+            post_stats.setdefault('enhance_metrics', {})[str(pg)] = einfo
+    if trim_mode != 'off':
+        bounds = None
+        ext = cache.get(str(pg))
+        if (ext and ext.get('lines') and ext.get('width')
+                and ext.get('height')):
+            cb = bbox_bounds_from_cache(ext)
+            if cb:
+                iw, ih = pil.size
+                bounds = scale_bounds(cb, ext['width'], ext['height'], iw, ih)
+        pil, tinfo = mask_border_shadow(pil, bounds, trim_mode)
+        if post_stats is not None:
+            tr = post_stats.setdefault('trim', {})
+            tr[tinfo['action']] = tr.get(tinfo['action'], 0) + 1
+            sides = post_stats.setdefault(
+                'shadow_sides', {'top': [], 'bottom': [], 'left': [], 'right': []})
+            for side, px in tinfo['sides'].items():
+                sides[side].append(px)
+            post_stats.setdefault('trim_detail', {})[str(pg)] = tinfo
+    # reportlab 5.x drawImage는 PIL.Image 직접 미허용 — ImageReader 래핑 필수.
+    # 무손실(Flate) 임베드 시 면당 ~3.7MB로 폭증(원본 JPEG DCT 대비 ~6배) —
+    # 후처리 이미지를 JPEG(q85) BytesIO로 재인코딩해 원본과 동급 용량 유지.
+    if pil.mode != 'RGB':
+        pil = pil.convert('RGB')
+    buf = io.BytesIO()
+    pil.save(buf, format='JPEG', quality=85)
+    buf.seek(0)
+    return ImageReader(buf)
+
+
 def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
-              runaway_pages=None):
+              runaway_pages=None, enhance_mode='off', trim_mode='off',
+              post_stats=None):
     """page_imgs: [(pg, img_path), ...] → searchable PDF 조립.
 
     순백 면: 이미지만 (텍스트 레이어 비움). 폭주 면: OCRia 폴백.
@@ -353,6 +410,11 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
     #36: 비순백 면의 BBox 캐시 이상(없음/오류/0줄)은 책 전체를 중단시키지 않고
     이미지 전용 삽입(텍스트 레이어 비움) 폴백 + `no_bbox_fallback` 카운트.
     단, 폴백 면 비율이 50% 초과(전체 2면 이상)면 실제 OCR 장애로 판단해 중단.
+
+    P01-02-16 후처리 (기본 off — 옵션 미지정 시 기존 동작 그대로):
+      enhance_mode: 흰종이 보정 off|auto|strong (면별 _postprocess_page 적용).
+      trim_mode   : 그림자 마스킹 off|auto (_bbox_cache 외곽 + 20px 보호선).
+      post_stats  : dict면 후처리 통계 수집 (분석 보고서용).
     """
     from reportlab.pdfgen import canvas
     from reportlab.pdfbase import pdfmetrics
@@ -389,10 +451,13 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
     fallback_set = set(fallback_pgs)
 
     for (pg, img), stats in zip(page_imgs, prescan):
+        # P01-02-16: 면별 후처리 (enhance → trim). both off면 원본 경로 그대로.
+        drawable = _postprocess_page(img, pg, cache, enhance_mode, trim_mode,
+                                     post_stats)
         if is_white(stats):
             W, H = DEFAULT_W, DEFAULT_H
             c.setPageSize((W, H))
-            c.drawImage(img, 0, 0, width=W, height=H, preserveAspectRatio=False)
+            c.drawImage(drawable, 0, 0, width=W, height=H, preserveAspectRatio=False)
             stats_tot['white'] += 1
             log(f'  면 {pg}: 순백 스킵 (텍스트 레이어 비움)')
             c.showPage()
@@ -401,7 +466,7 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
             # #36: 이미지 전용 삽입 (텍스트 레이어 비움) — 책 전체 중단 없음
             W, H = DEFAULT_W, DEFAULT_H
             c.setPageSize((W, H))
-            c.drawImage(img, 0, 0, width=W, height=H, preserveAspectRatio=False)
+            c.drawImage(drawable, 0, 0, width=W, height=H, preserveAspectRatio=False)
             stats_tot['no_bbox_fallback'] += 1
             log(f'  면 {pg}: BBox 캐시 이상 — 이미지 전용 삽입 '
                 f'(텍스트 레이어 비움)')
@@ -417,7 +482,7 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
         else:
             placements, meta = align_page(ordered, pepper_text)
         c.setPageSize((W, H))
-        c.drawImage(img, 0, 0, width=W, height=H, preserveAspectRatio=False)
+        c.drawImage(drawable, 0, 0, width=W, height=H, preserveAspectRatio=False)
         for pl in placements:
             draw_invisible_text(c, pl['bbox'], pl['text'], W, H)
         stats_tot['lines'] += meta['n_lines']
@@ -1050,11 +1115,18 @@ def move_original(kind, path, yymmdd, success):
     return dest
 
 
-def process_job(kind, path, yymmdd, dry_run=False):
+def process_job(kind, path, yymmdd, dry_run=False,
+                enhance_mode='off', trim_mode='off', mode='service'):
     """단일 잡 처리: 면 추출 → Phase 1(GPU) → Phase 2(CPU) → 검증 → 이동.
 
     안전장치: ALL PASS 시에만 req_done 이동 / 실패 시 req_fail 이동(원본 보존).
     임시 해제 폴더(_pages)는 성공·실패 무관 rmtree (finally).
+
+    P01-02-16 후처리 옵션 (기본 off — 기존 동작 보존):
+      enhance_mode: 흰종이 보정 off|auto|strong.
+      trim_mode   : 그림자 마스킹 off|auto.
+      mode        : service|analysis (analysis는 후처리 통계 수집).
+    재생성 경로: out_pdf 기존 존재 시 _old-YYMMDD.NO 백업 후 덮어쓰기.
     반환: 결과 dict.
     """
     book = book_name(kind, path)
@@ -1108,12 +1180,20 @@ def process_job(kind, path, yymmdd, dry_run=False):
                                         bbox_cache_path)
 
         # 4) Phase 2-b (CPU): PDF 조립 (v2 역매핑 + 신규 정규화)
+        # P01-02-16: 재생성 경로 — 기존 out_pdf가 있으면 _old-YYMMDD.NO 백업
+        if os.path.isfile(out_pdf):
+            backup = backup_with_old_version(out_pdf)
+            log(f'  기존 PDF 백업: {backup}')
         min_bytes = max(MIN_PDF_BYTES,
                         RUN_MIN_BYTES_PER_PAGE * len(page_imgs))
+        post_stats = {} if mode == 'analysis' else None
         stats = with_retries(
             lambda: run_with_timeout(
                 lambda: build_pdf(page_imgs, out_pdf, cache, pepper_dir,
-                                  doc_id, build_ver, runaway_pages=set(runaway)),
+                                  doc_id, build_ver, runaway_pages=set(runaway),
+                                  enhance_mode=enhance_mode,
+                                  trim_mode=trim_mode,
+                                  post_stats=post_stats),
                 JOB_TIMEOUT, 'PDF 조립'),
             'PDF 조립')
         log(f'조립 통계: {stats}')
@@ -1141,9 +1221,280 @@ def process_job(kind, path, yymmdd, dry_run=False):
             log(f'  임시 해제 폴더 삭제: {extract_dir}')
 
 
-def run_batch(limit=None, dry_run=False):
+# ---------------------------------------------------------------------------
+# P01-02-16: --rebuild — 기존 책 폴더 CPU 전용 재조립 (OCR 재실행 없음)
+# ---------------------------------------------------------------------------
+def _percentile(values, q):
+    """간단 백분위 (정렬 인덱스, 결정론적). values: list[float]."""
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))
+    return s[idx]
+
+
+def _write_analysis_report(book_dir, report):
+    """_analysis_report.md + _analysis_report.json 생성 (도서 폴더 안)."""
+    md_path = os.path.join(book_dir, '_analysis_report.md')
+    json_path = os.path.join(book_dir, '_analysis_report.json')
+    _save_json_atomic(json_path, report)
+
+    t = report.get('timing', {})
+    sz = report.get('size', {})
+    enh = report.get('enhance', {})
+    trim = report.get('trim', {})
+    skew = report.get('skew', {})
+    lines = []
+    lines.append(f"# {report.get('book', '?')} 후처리 분석 보고서")
+    lines.append('')
+    lines.append(f"> 생성: {report.get('generated', '?')} · "
+                 f"모드: {report.get('mode', '?')} · "
+                 f"빌드: {report.get('build_ver', '?')}")
+    lines.append('')
+    lines.append('## 1. 소요 시간 (실측)')
+    lines.append('')
+    lines.append('| 단계 | 합계(초) | 초/면 |')
+    lines.append('| --- | --- | --- |')
+    for stage in ('extract', 'build', 'skew', 'verify', 'total'):
+        tot = t.get(stage, 0.0)
+        per = t.get(f'{stage}_per_page', 0.0)
+        lines.append(f'| {stage} | {tot:.1f} | {per:.3f} |')
+    lines.append('')
+    lines.append('## 2. 용량 전/후')
+    lines.append('')
+    lines.append(f"- 조립 전: {sz.get('before_mb', 0):.2f} MB "
+                 f"({sz.get('before_bytes', 0):,} bytes)")
+    lines.append(f"- 조립 후: {sz.get('after_mb', 0):.2f} MB "
+                 f"({sz.get('after_bytes', 0):,} bytes)")
+    lines.append(f"- 백업: `{os.path.basename(sz.get('backup', '') or '-')}`")
+    lines.append('')
+    lines.append('## 3. 흰종이 보정 (enhance_paper)')
+    lines.append('')
+    lines.append(f"- 적용(applied): {enh.get('applied', 0)}면")
+    lines.append(f"- 스킵·표지/컬러 사진(skip_color): {enh.get('skip_color', 0)}면")
+    lines.append(f"- 스킵·균일 스캔(skip_uniform): {enh.get('skip_uniform', 0)}면")
+    lines.append('')
+    lines.append('## 4. 동적 그림자 마스킹 (mask_border_shadow)')
+    lines.append('')
+    lines.append('| 면 | 평균(px) | 최대(px) |')
+    lines.append('| --- | --- | --- |')
+    for side in ('top', 'bottom', 'left', 'right'):
+        lines.append(f"| {side} | {trim.get(f'{side}_avg', 0):.1f} "
+                     f"| {trim.get(f'{side}_max', 0)} |")
+    lines.append('')
+    lines.append('## 5. 기울기 각도 (skew_deg, 측정 전용)')
+    lines.append('')
+    lines.append(f"- 중앙값: {skew.get('median', 0):.2f}도")
+    lines.append(f"- 95%: {skew.get('p95', 0):.2f}도")
+    lines.append(f"- 최대(절대값): {skew.get('max_abs', 0):.2f}도")
+    lines.append('')
+    lines.append('## 6. 예외 면 목록')
+    lines.append('')
+    lines.append(f"- no_bbox_fallback: {report.get('no_bbox_fallback', [])}")
+    lines.append(f"- 순백(white): {report.get('white_pgs', [])}")
+    lines.append(f"- 폭주(runaway): {report.get('runaway_pgs', [])}")
+    lines.append('')
+    lines.append('## 7. 검증')
+    lines.append('')
+    lines.append(f"- all_pass: {report.get('all_pass')}")
+    lines.append(f"- 페이지 수: {report.get('pages')}")
+    lines.append('')
+    with open(md_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines))
+    log(f'분석 보고서 저장: {md_path}')
+    log(f'분석 보고서 JSON: {json_path}')
+    return md_path, json_path
+
+
+def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
+                 mode='service'):
+    """기존 책 폴더 CPU 전용 재조립 (P01-02-16 프로토타입).
+
+    전제: book_dir 안에 _pepper_cache/ + _bbox_cache.json + verify.json +
+    {book}_byImg.pdf 존재. OCR(GPU) 재실행 없음 — 캐시만 재사용.
+
+    순서:
+      0) verify.json → 원본 zip 경로(moved_to) 확인 (zip 무변경, 읽기 전용)
+      1) zip → 면 이미지 임시 추출 (_pages, 처리 후 rmtree)
+      2) 기존 _byImg.pdf → _old-YYMMDD.NO 백업 (backup_with_old_version)
+      3) build_pdf(enhance/trim 옵션) → 정식명 _byImg.pdf 재저장
+      4) verify_pdf 검증
+      5) mode=analysis면 _analysis_report.md/.json 생성
+    반환: 결과 dict.
+    """
+    if enhance_mode not in ENHANCE_MODES:
+        raise ValueError(f'enhance_mode 오류: {enhance_mode!r}')
+    if trim_mode not in TRIM_MODES:
+        raise ValueError(f'trim_mode 오류: {trim_mode!r}')
+    if mode not in ('service', 'analysis'):
+        raise ValueError(f'mode 오류: {mode!r}')
+
+    book = os.path.basename(os.path.normpath(book_dir))
+    verify_path = os.path.join(book_dir, 'verify.json')
+    if not os.path.isfile(verify_path):
+        raise RuntimeError(f'verify.json 없음 — 재조립 불가: {verify_path}')
+    with open(verify_path, encoding='utf-8') as f:
+        vjson = json.load(f)
+    zip_path = vjson.get('moved_to')
+    if not zip_path or not os.path.isfile(zip_path):
+        raise RuntimeError(f'원본 zip 경로 확인 불가(moved_to): {zip_path}')
+    log(f'=== 재조립 시작 {book} (enhance={enhance_mode} trim={trim_mode} '
+        f'mode={mode}) ===')
+    log(f'  원본 zip(읽기 전용): {zip_path}')
+
+    pepper_dir = os.path.join(book_dir, '_pepper_cache')
+    bbox_cache_path = os.path.join(book_dir, '_bbox_cache.json')
+    extract_dir = os.path.join(book_dir, '_pages')
+    out_pdf = os.path.join(book_dir, f'{book}_byImg.pdf')
+    doc_id = vjson.get('doc_id', f'DOC-{book}-rebuild')
+    build_ver = 'rebuild-v1-p010216'
+
+    t_total0 = time.time()
+    page_imgs = None
+    try:
+        # 0) BBox 캐시 로드 (읽기 전용)
+        with open(bbox_cache_path, encoding='utf-8') as f:
+            cache = json.load(f)
+        log(f'  BBox 캐시 로드: {len(cache)}면')
+
+        # 1) zip → 면 이미지 임시 추출 (zip 무변경)
+        t0 = time.time()
+        page_imgs, _used = prepare_job_images('image_zip', zip_path, extract_dir)
+        t_extract = time.time() - t0
+        if not page_imgs:
+            raise RuntimeError(f'면 이미지 없음: {zip_path}')
+        n_pages = len(page_imgs)
+        log(f'  면 추출 완료: {n_pages}면 ({t_extract:.1f}초)')
+
+        # 순백/폭주 면 (기존 검증 로직 재사용)
+        white_pgs = [pg for pg, img in page_imgs if is_white(white_stats(img))]
+        runaway = []
+        for pg, _img in page_imgs:
+            if pg in white_pgs:
+                continue
+            ptxt = load_pepper_text(pepper_dir, pg)
+            pn = normalize_line(ptxt) if ptxt else ''
+            tr, _why = token_runaway(pn)
+            if tr:
+                runaway.append(pg)
+
+        # 2) 기존 PDF 백업 (_old-YYMMDD.NO)
+        size_before = os.path.getsize(out_pdf) if os.path.isfile(out_pdf) else 0
+        backup = backup_with_old_version(out_pdf)
+        if backup:
+            log(f'  기존 PDF 백업: {os.path.basename(backup)}')
+
+        # 3) PDF 재조립 (후처리 옵션)
+        post_stats = {} if mode == 'analysis' else None
+        t0 = time.time()
+        stats = build_pdf(page_imgs, out_pdf, cache, pepper_dir, doc_id,
+                          build_ver, runaway_pages=set(runaway),
+                          enhance_mode=enhance_mode, trim_mode=trim_mode,
+                          post_stats=post_stats)
+        t_build = time.time() - t0
+        log(f'  재조립 완료: {t_build:.1f}초 ({t_build / n_pages:.3f}초/면)')
+
+        # 4) 검증
+        min_bytes = max(MIN_PDF_BYTES, RUN_MIN_BYTES_PER_PAGE * n_pages)
+        t0 = time.time()
+        checks, all_pass = verify_pdf(out_pdf, page_imgs, white_pgs, doc_id,
+                                      build_ver, min_bytes)
+        t_verify = time.time() - t0
+        size_after = os.path.getsize(out_pdf)
+        log(f'  검증: all_pass={all_pass} pages={checks["pdf_pages"]} '
+            f'size={size_after:,} ({t_verify:.1f}초)')
+
+        # 5) 분석 보고서 (mode=analysis)
+        report = None
+        if mode == 'analysis':
+            t0 = time.time()
+            skew_vals = []
+            for pg, img in page_imgs:
+                try:
+                    from PIL import Image as _PILImage
+                    with _PILImage.open(img) as im:
+                        skew_vals.append(estimate_skew_deg(im))
+                except Exception:  # noqa: BLE001 — 면별 측정 실패는 0으로 격리
+                    skew_vals.append(0.0)
+            t_skew = time.time() - t0
+            log(f'  기울기 측정: {t_skew:.1f}초 ({t_skew / n_pages:.3f}초/면)')
+
+            shadow_sides = (post_stats or {}).get('shadow_sides', {})
+            trim_summary = {}
+            for side in ('top', 'bottom', 'left', 'right'):
+                vals = shadow_sides.get(side, [])
+                trim_summary[f'{side}_avg'] = (sum(vals) / len(vals)) if vals else 0.0
+                trim_summary[f'{side}_max'] = max(vals) if vals else 0
+            enh_counts = (post_stats or {}).get('enhance', {})
+            t_total = time.time() - t_total0
+            report = {
+                'book': book, 'mode': mode, 'build_ver': build_ver,
+                'generated': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'pages': n_pages, 'all_pass': all_pass,
+                'timing': {
+                    'extract': round(t_extract, 1),
+                    'extract_per_page': round(t_extract / n_pages, 3),
+                    'build': round(t_build, 1),
+                    'build_per_page': round(t_build / n_pages, 3),
+                    'skew': round(t_skew, 1),
+                    'skew_per_page': round(t_skew / n_pages, 3),
+                    'verify': round(t_verify, 1),
+                    'verify_per_page': round(t_verify / n_pages, 3),
+                    'total': round(t_total, 1),
+                    'total_per_page': round(t_total / n_pages, 3),
+                },
+                'size': {
+                    'before_bytes': size_before,
+                    'before_mb': round(size_before / 1048576, 2),
+                    'after_bytes': size_after,
+                    'after_mb': round(size_after / 1048576, 2),
+                    'backup': backup,
+                },
+                'enhance': {
+                    'applied': enh_counts.get('applied', 0),
+                    'skip_color': enh_counts.get('skip_color', 0),
+                    'skip_uniform': enh_counts.get('skip_uniform', 0),
+                },
+                'trim': trim_summary,
+                'skew': {
+                    'median': round(_percentile(skew_vals, 0.50), 2),
+                    'p95': round(_percentile(skew_vals, 0.95), 2),
+                    'max_abs': round(max((abs(v) for v in skew_vals),
+                                         default=0.0), 2),
+                },
+                'no_bbox_fallback': [pg for pg in
+                                     (post_stats or {}).get('fallback_pgs', [])],
+                'white_pgs': white_pgs,
+                'runaway_pgs': runaway,
+                'stats': stats,
+                'checks': checks,
+            }
+            # no_bbox_fallback 면 목록은 캐시 이상 면을 재계산해 기록
+            fb_pgs = []
+            for pg, img in page_imgs:
+                if pg in white_pgs:
+                    continue
+                ext = cache.get(str(pg))
+                if not ext or not ext.get('lines') or ext.get('error'):
+                    fb_pgs.append(pg)
+            report['no_bbox_fallback'] = fb_pgs
+            _write_analysis_report(book_dir, report)
+
+        return {'book': book, 'all_pass': all_pass, 'pages': n_pages,
+                'size_before': size_before, 'size_after': size_after,
+                'backup': backup, 'report': report, 'checks': checks}
+    finally:
+        # 임시 추출 폴더는 성공·실패 무관 반드시 삭제 (zip 무변경)
+        if os.path.isdir(extract_dir):
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            log(f'  임시 추출 폴더 삭제: {extract_dir}')
+
+
+def run_batch(limit=None, dry_run=False, enhance_mode='off', trim_mode='off',
+              mode='service'):
     """--run 엔트리: discover_jobs → 잡별 process_job → 요약.
 
+    P01-02-16 후처리 옵션은 잡별 process_job으로 전달 (기본 off — 기존 동작).
     exit code: 전 잡 ALL PASS → 0 / 실패·예외 잡 1개 이상 → 2.
     """
     yymmdd = time.strftime('%y%m%d')
@@ -1160,7 +1511,9 @@ def run_batch(limit=None, dry_run=False):
     for i, (kind, path) in enumerate(jobs, 1):
         log(f'--- 잡 {i}/{len(jobs)} ---')
         try:
-            res = process_job(kind, path, yymmdd, dry_run=dry_run)
+            res = process_job(kind, path, yymmdd, dry_run=dry_run,
+                              enhance_mode=enhance_mode, trim_mode=trim_mode,
+                              mode=mode)
             results.append(res)
             if not dry_run and not res.get('all_pass'):
                 n_fail += 1
@@ -1255,6 +1608,49 @@ def run_smoke(work_dir):
 # ---------------------------------------------------------------------------
 # main — 안전장치 ① exit code
 # ---------------------------------------------------------------------------
+def _parse_postprocess_opts(args):
+    """P01-02-16 후처리 CLI 옵션 파싱 (수동 argv — 기존 파싱 스타일 유지).
+
+    --enhance-paper off|auto|strong (기본 off)
+    --trim-shadow   off|auto        (기본 off)
+    --mode          service|analysis (기본 service)
+
+    반환: (enhance_mode, trim_mode, mode, err) — err가 None이면 성공.
+    """
+    enhance_mode = 'off'
+    trim_mode = 'off'
+    mode = 'service'
+    if '--enhance-paper' in args:
+        i = args.index('--enhance-paper')
+        try:
+            enhance_mode = args[i + 1]
+        except IndexError:
+            return None, None, None, '--enhance-paper 뒤 값 필요 (off|auto|strong)'
+        if enhance_mode not in ENHANCE_MODES:
+            return None, None, None, (
+                f'--enhance-paper 값 오류: {enhance_mode!r} '
+                f'(허용: {ENHANCE_MODES})')
+    if '--trim-shadow' in args:
+        i = args.index('--trim-shadow')
+        try:
+            trim_mode = args[i + 1]
+        except IndexError:
+            return None, None, None, '--trim-shadow 뒤 값 필요 (off|auto)'
+        if trim_mode not in TRIM_MODES:
+            return None, None, None, (
+                f'--trim-shadow 값 오류: {trim_mode!r} (허용: {TRIM_MODES})')
+    if '--mode' in args:
+        i = args.index('--mode')
+        try:
+            mode = args[i + 1]
+        except IndexError:
+            return None, None, None, '--mode 뒤 값 필요 (service|analysis)'
+        if mode not in ('service', 'analysis'):
+            return None, None, None, (
+                f'--mode 값 오류: {mode!r} (허용: service|analysis)')
+    return enhance_mode, trim_mode, mode, None
+
+
 def main():
     args = sys.argv[1:]
     if '--smoke' in args:
@@ -1293,14 +1689,46 @@ def main():
             except (IndexError, ValueError):
                 log(f'ERROR: --limit 뒤 정수 필요: {args}')
                 sys.exit(1)
-        sys.exit(run_batch(limit=limit, dry_run=dry_run))
+        enhance_mode, trim_mode, mode, err = _parse_postprocess_opts(args)
+        if err:
+            log(f'ERROR: {err}')
+            sys.exit(1)
+        sys.exit(run_batch(limit=limit, dry_run=dry_run,
+                           enhance_mode=enhance_mode, trim_mode=trim_mode,
+                           mode=mode))
+    elif '--rebuild' in args:
+        ri = args.index('--rebuild')
+        try:
+            book_dir = args[ri + 1]
+        except IndexError:
+            log(f'ERROR: --rebuild 뒤 책 폴더 경로 필요: {args}')
+            sys.exit(1)
+        enhance_mode, trim_mode, mode, err = _parse_postprocess_opts(args)
+        if err:
+            log(f'ERROR: {err}')
+            sys.exit(1)
+        try:
+            res = rebuild_book(book_dir, enhance_mode=enhance_mode,
+                               trim_mode=trim_mode, mode=mode)
+        except Exception as e:  # noqa: BLE001
+            log(f'재조립 실패: {e}')
+            sys.exit(2)
+        log(f'재조립 완료: all_pass={res["all_pass"]} pages={res["pages"]} '
+            f'size {res["size_before"] / 1048576:.2f}MB → '
+            f'{res["size_after"] / 1048576:.2f}MB')
+        sys.exit(0 if res['all_pass'] else 2)
     else:
         log('사용법: nightly_batch.py [--smoke [--keep] | --discover'
-            ' | --run [--limit N] [--dry-run]]')
+            ' | --run [--limit N] [--dry-run] | --rebuild <book_dir>]')
         log('  --smoke    : 대표 5면 스모크 테스트 (캐시 재사용, 원본 무변경)')
         log('  --discover : req_image/req_pdf 신규 작업 스캔 (읽기 전용)')
         log('  --run      : 실전 러너 — 2단계 시분할 (로모 시분할 + GPU/CPU)')
         log('               [--limit N] 잡 수 제한 · [--dry-run] 계획만 출력')
+        log('  --rebuild  : 기존 책 폴더 CPU 전용 재조립 (OCR 재실행 없음)')
+        log('               후처리 옵션(기본 off — 기존 동작 보존):')
+        log('               --enhance-paper off|auto|strong  (흰종이 보정)')
+        log('               --trim-shadow off|auto           (그림자 마스킹)')
+        log('               --mode service|analysis          (analysis: 보고서)')
         sys.exit(0)
 
 
