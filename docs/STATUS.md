@@ -18,7 +18,8 @@ updated: 2027-01-01
 - **P01-02-12 CJK 방지 통일 룰셋 반영 (2026-12-31)** — 괄호 예외 폐지(`ALLOWED_CJK_PAREN_RE` 삭제): 코드블록·인라인 백틱만 허용, 잔여 CJK 하드 오류. 단위테스트 21건 갱신. check_harness 오류 **0건**.
 - **P01-02-13 `--run` 실전 러너 + zip 하위폴더 지원 완료 (2026-12-31)** — `nightly_batch.py --run [--limit N] [--dry-run]` 완성: **2단계 시분할**(Phase 1 GPU: 로모 중지 → `PepperOCR-VL` 면 텍스트 `res_ocr\{yymmdd}\<book>\_pepper_cache\` 이어하기 → `try/finally` 로모 자동 재기동 `200/401` 확인 / Phase 2 CPU: `OCRia-nano` BBox + `text_normalize` + v2 역매핑 조립 → `verify_pdf` → 임시 리소스 삭제 → 원본 이동) · **zip 하위폴더 재귀 추출**(`os.walk` — 하위폴더 `.jpg/.jpeg/.png` 누락 0, CZUR 텍스트 미사용, `__MACOSX` 잔재 제외) · **임시 해제 폴더 `rmtree` + 원본만 이동**(성공 `req_done\{yymmdd}\` / 실패 `req_fail\{yymmdd}\`) · 안전장치 3종 유지(ALL PASS 시에만 이동·max_retries=3·타임아웃) · 단위테스트 **11건** + 기존 **29건** 통과 · `--dry-run` 3건 검증(도메인 주도 설계 604면 · 사피엔스 639면 · 그냥Postgres 472면).
 - **P01-02-15 3대 버그 수정 완료 (2027-01-01)** — #35 `restart_lomo()` cmd.exe 이중 이스케이프(경로 양끝 큰따옴표 제거) + #36 `build_pdf()` BBox 캐시 이상 면(없음/오류/0줄) **이미지 전용 폴백**(`no_bbox_fallback` 카운트·비율 50% 초과 시에만 중단) + #38 `stop_lomo()` **자기 PID 방어**(조상 체인 정지 + `kill_order` 제외) — 신규 단위테스트 **7건** + 기존 포함 **47건** 통과 · 폭주 회귀 ALL PASS · 하네스 오류 0건. **실사고 근거**(261231 b2): EFFECTIVE_JAVA_3E 28면 0줄로 잡 실패(캐시 525면 중 0줄 4면=0.76%) + TDD 잡 `stop_lomo` 조상에 배치 PID 포함 → 배치 자기 종료. PR #39.
-- **다음 태스크**: P01-02-13 `--run` 실전 배치 **재기동**(수정 반영, 보스 지시 대기) → P01-03(PRD) / P01-04(아키텍처·데이터·API).
+- **P01-02-16 1차 프로토타입: 이미지 후처리 + 분석 보고서 완료 (2027-01-01)** — 이슈 #41: `image_postprocess.py` 신규(`enhance_paper` 흰종이 보정·`mask_border_shadow` 동적 그림자 마스킹·`estimate_skew_deg` 기울기 측정·`backup_with_old_version` `_old` 백업) + `nightly_batch.py` 통합(`--enhance-paper`·`--trim-shadow`·`--mode`·`--rebuild`, 기본 off 후방 호환) + 단위테스트 **20건**(기존 포함 **67건** 통과) + **607면 CPU 프로토타입 완주**(enhance=auto·trim=auto·analysis): `all_pass=True`·**607/607면**·용량 **200.53MB→249.78MB(1.25배)**·조립 **0.846초/면**·기울기 측정 0.489초/면·enhance **576적용/31스킵(skip_color)**·그림자 하·좌·우 max **120px**·기울기 중앙값 **0°**·p95 **0.5°**·max **10°**·no_bbox_fallback **7면**·분석 보고서(`_analysis_report.md`/`.json`) 저장. **용량 폭증(6.35배) 발견 → JPEG(q85) 재인코딩 수정**으로 1.25배 수렴 + 조립 2.5배 빨라짐(2.084→0.846초/면). PR #43.
+- **다음 태스크**: P01-02-16 후속(기울기 보정·품질/용량 튜닝) / P01-02-13 `--run` 실전 배치 **재기동**(보스 지시 대기) → P01-03(PRD) / P01-04(아키텍처·데이터·API).
 
 ## 2. 활성 태스크
 
@@ -37,6 +38,7 @@ updated: 2027-01-01
 | P01-02-12 CJK 방지 통일 룰셋 반영 | - | `task/P01-02-12-cjk-unified-rule-JKWS` | **완료** (2026-12-31) | 선행: P01-02-11 / 후속: 없음 | 괄호 예외 폐지 + 잔여 CJK 하드 오류 + 단위테스트 21건 | 보스 |
 | P01-02-13 `--run` 실전 러너·zip 하위폴더 | - | `task/P01-02-13-nightly-runner-JKWS` | **완료** (2026-12-31) | 선행: P01-02-10 / 후속: 보스 실전 배치 실행 | `--run` 2단계 시분할 + zip 재귀 추출 + 단위테스트 11건 + dry-run 3건 | 보스 |
 | P01-02-15 3대 버그 수정 (#35 #36 #38) | #35 #36 #38 | `task/P01-02-15-batch-bugfixes-JKWS` | **완료** (PR #39) | 선행: P01-02-13 / 후속: 배치 재기동(보스 지시) | 3대 버그 수정 + 단위테스트 7건 + 기존 47건·회귀·하네스 통과 | 보스 |
+| P01-02-16 1차 프로토타입: 이미지 후처리 | #41 | `task/P01-02-16-postprocess-proto-JKWS` | **완료** (PR #43) | 선행: P01-02-15 / 후속: 기울기 보정·품질 튜닝 | 후처리 모듈 4종 + nightly_batch 통합 + 단위테스트 20건 + 607면 프로토타입 all_pass | 보스 |
 
 ## 3. 완료된 태스크
 
@@ -58,6 +60,7 @@ updated: 2027-01-01
 | P01-02-12 CJK 방지 통일 룰셋 반영 | 괄호 예외 폐지(`ALLOWED_CJK_PAREN_RE` 삭제) — 코드블록·인라인 백틱만 허용 + 잔여 CJK 하드 오류 + 단위테스트 21건 갱신 | **check_harness 오류 0건·단위테스트 21/21** | PR #31 |
 | P01-02-13 `--run` 실전 러너·zip 하위폴더 | 2단계 시분할 러너(로모 시분할 + PepperOCR-VL + OCRia-nano) + zip `os.walk` 재귀 추출 + 임시정리·원본이동 + 단위테스트 11건 | **단위 11/11·기존 29/29·dry-run 3건(604+639+472면)** | - |
 | P01-02-15 3대 버그 수정 | #35 `restart_lomo` 따옴표 이스케이프 + #36 `build_pdf` 캐시 이상 면 이미지 전용 폴백(50% 초과 시 중단) + #38 `stop_lomo` 자기 PID 방어 | **신규 단위 7/7·기존 포함 47/47·폭주 회귀 ALL PASS·하네스 오류 0건** | [PR #39](https://github.com/jkoogit/jkPdfOcr/pull/39) |
+| P01-02-16 1차 프로토타입: 이미지 후처리 | `image_postprocess.py` 4종(흰종이 보정·그림자 마스킹·기울기 측정·`_old` 백업) + `nightly_batch.py` 통합(`--enhance-paper`·`--trim-shadow`·`--mode`·`--rebuild`) + JPEG(q85) 재인코딩 | **단위 20/20·기존 포함 67/67·하네스 0건·607면 all_pass·200.53→249.78MB(1.25배)·0.846초/면** | [PR #43](https://github.com/jkoogit/jkPdfOcr/pull/43) |
 
 ## 4. 확정된 다음 작업 대상 (세분화 계획 — 보스 지시: 대형 작업 분할)
 
@@ -118,3 +121,4 @@ updated: 2027-01-01
 | 2026-12-31 | P01 | P01-02-12 | 보스 | CJK 방지 통일 룰셋 반영: 괄호 예외 폐지(`ALLOWED_CJK_PAREN_RE` 삭제) — 코드블록·인라인 백틱만 허용, 잔여 CJK 하드 오류 + 단위테스트 21건 갱신 | OpenCode | Qwen4-35B | - | 태스크정리 |
 | 2026-12-31 | P01 | P01-02-13 | 보스 | `--run` 실전 러너(2단계 시분할: 로모 시분할 + PepperOCR-VL + OCRia-nano) + zip 하위폴더 재귀 추출(`os.walk`) + 임시정리·원본이동 + 단위테스트 11건 + dry-run 3건 검증 | OpenCode | Qwen4-35B | - | 태스크정리 |
 | 2027-01-01 | P01 | P01-02-15 | 보스 | 3대 버그 수정: `restart_lomo` 따옴표 이스케이프(#35) + `build_pdf` 캐시 이상 면 이미지 전용 폴백(#36) + `stop_lomo` 자기 PID 방어(#38) + 단위테스트 7건 | OpenCode | Qwen4-35B | [PR #39](https://github.com/jkoogit/jkPdfOcr/pull/39) | 태스크정리 |
+| 2027-01-01 | P01 | P01-02-16 | 보스 | 1차 프로토타입: 이미지 후처리 모듈 4종 + nightly_batch 통합 + 607면 CPU 프로토타입(all_pass·1.25배) + JPEG(q85) 재인코딩 수정 | OpenCode | Qwen4-35B | [PR #43](https://github.com/jkoogit/jkPdfOcr/pull/43) | 태스크정리 |
