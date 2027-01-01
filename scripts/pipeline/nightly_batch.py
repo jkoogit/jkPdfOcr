@@ -30,7 +30,8 @@ from text_normalize import normalize_line, pepper_plain_lines, join_orphan_conte
 from image_postprocess import (  # noqa: E402
     enhance_paper, mask_border_shadow, estimate_skew_deg,
     backup_with_old_version, bbox_bounds_from_cache, scale_bounds,
-    ENHANCE_MODES, TRIM_MODES,
+    postprocess_page_image, compute_canvas_size, normalize_to_canvas,
+    transform_bbox, ENHANCE_MODES, TRIM_MODES, NORMALIZE_SIZE_MODES,
 )
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -349,29 +350,34 @@ def load_pepper_text(pepper_dir, pg):
 
 
 def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
-                      post_stats=None):
-    """면 이미지 후처리: enhance_paper(흰종이 보정) + mask_border_shadow(그림자).
+                      post_stats=None, canvas_wh=None, size_page=None):
+    """면 이미지 후처리: mask_border_shadow(그림자) → enhance_paper(흰종이 보정).
 
-    반환: reportlab drawImage 용 드로어블 (PIL.Image 또는 원본 경로 str).
-    두 모드 모두 off면 원본 경로를 그대로 반환 (기존 동작 보존 — P01-02-16 호환).
+    반환: reportlab drawImage 용 드로어블.
+      - 후처리/정규화 모두 off: 원본 경로 str (기존 동작 보존 — P01-02-16 호환)
+      - 그 외: PIL.Image (canvas_wh 주어지면 캔버스 크기 — P01-02-17 v2)
+        → build_pdf에서 JPEG(q85) 재인코딩 후 ImageReader 래핑.
 
-    enhance → trim 순서 적용 (보정 후 그림자 마스킹). trim 은 _bbox_cache.json
-    텍스트 외곽을 이미지 픽스 좌표로 스케일해 BBox+20px 하드 보호선을 보장.
+    P01-02-17 v2 순서 수정: trim → enhance. 원본 휘도에서 그림자/검은 띠를
+    먼저 검출·#FFFFFF 마스킹한 뒤 enhance_paper를 적용한다 (조명 평탄화로
+    그림자가 옅어지기 전에 검출 — 1차 프로토타입 enhance → trim 버그 수정).
+    공용 파이프라인은 image_postprocess.postprocess_page_image()가 담당.
+    trim 은 _bbox_cache.json 텍스트 외곽을 이미지 픽스 좌표로 스케일해
+    BBox+20px 하드 보호선을 보장. post_stats 키 형식(enhance/enhance_metrics/
+    trim/shadow_sides/trim_detail)은 P01-02-16과 동일하게 유지.
+
+    P01-02-17 v2 크기 표준화: canvas_wh (max_w, max_h)가 주어지면 후처리
+    결과에 normalize_to_canvas(비율 유지 확대 + 흰 캔버스 중앙 배치)를
+    적용해 캔버스 크기 JPEG(ImageReader) 드로어블을 반환하고
+    (scale, pad_x, pad_y)를 size_page[str(pg)]에 기록한다.
     """
-    if enhance_mode == 'off' and trim_mode == 'off':
+    if enhance_mode == 'off' and trim_mode == 'off' and canvas_wh is None:
         return img_path
     import io
     from PIL import Image as _PILImage
-    from reportlab.lib.utils import ImageReader
     pil = _PILImage.open(img_path)
-    if enhance_mode != 'off':
-        pil, einfo = enhance_paper(pil, enhance_mode)
-        if post_stats is not None:
-            enh = post_stats.setdefault('enhance', {})
-            enh[einfo['action']] = enh.get(einfo['action'], 0) + 1
-            post_stats.setdefault('enhance_metrics', {})[str(pg)] = einfo
+    bounds = None
     if trim_mode != 'off':
-        bounds = None
         ext = cache.get(str(pg))
         if (ext and ext.get('lines') and ext.get('width')
                 and ext.get('height')):
@@ -379,8 +385,15 @@ def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
             if cb:
                 iw, ih = pil.size
                 bounds = scale_bounds(cb, ext['width'], ext['height'], iw, ih)
-        pil, tinfo = mask_border_shadow(pil, bounds, trim_mode)
-        if post_stats is not None:
+    pil, einfo, tinfo = postprocess_page_image(pil, bounds,
+                                               enhance=enhance_mode,
+                                               trim=trim_mode)
+    if post_stats is not None:
+        if enhance_mode != 'off':
+            enh = post_stats.setdefault('enhance', {})
+            enh[einfo['action']] = enh.get(einfo['action'], 0) + 1
+            post_stats.setdefault('enhance_metrics', {})[str(pg)] = einfo
+        if trim_mode != 'off':
             tr = post_stats.setdefault('trim', {})
             tr[tinfo['action']] = tr.get(tinfo['action'], 0) + 1
             sides = post_stats.setdefault(
@@ -388,6 +401,13 @@ def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
             for side, px in tinfo['sides'].items():
                 sides[side].append(px)
             post_stats.setdefault('trim_detail', {})[str(pg)] = tinfo
+    # P01-02-17 v2: 캔버스 정규화 (비율 유지 확대 + 흰 배경 중앙 배치)
+    if canvas_wh is not None:
+        pil, nscale, pad_x, pad_y = normalize_to_canvas(pil, canvas_wh[0],
+                                                        canvas_wh[1])
+        if size_page is not None:
+            size_page[str(pg)] = {'scale': nscale, 'pad_x': pad_x,
+                                  'pad_y': pad_y}
     # reportlab 5.x drawImage는 PIL.Image 직접 미허용 — ImageReader 래핑 필수.
     # 무손실(Flate) 임베드 시 면당 ~3.7MB로 폭증(원본 JPEG DCT 대비 ~6배) —
     # 후처리 이미지를 JPEG(q85) BytesIO로 재인코딩해 원본과 동급 용량 유지.
@@ -396,12 +416,13 @@ def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
     buf = io.BytesIO()
     pil.save(buf, format='JPEG', quality=85)
     buf.seek(0)
+    from reportlab.lib.utils import ImageReader
     return ImageReader(buf)
 
 
 def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
               runaway_pages=None, enhance_mode='off', trim_mode='off',
-              post_stats=None):
+              post_stats=None, normalize_size='off'):
     """page_imgs: [(pg, img_path), ...] → searchable PDF 조립.
 
     순백 면: 이미지만 (텍스트 레이어 비움). 폭주 면: OCRia 폴백.
@@ -415,11 +436,24 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
       enhance_mode: 흰종이 보정 off|auto|strong (면별 _postprocess_page 적용).
       trim_mode   : 그림자 마스킹 off|auto (_bbox_cache 외곽 + 20px 보호선).
       post_stats  : dict면 후처리 통계 수집 (분석 보고서용).
+
+    P01-02-17 v2 크기 표준화 (기본 off — 기존 동작 완전 보존):
+      normalize_size: off|max. max면 책 전체 면 크기 스캔(cheap — Pillow
+        Image.open().size만 읽기) → 넓이 최대 면 기준 캔버스 (max_w, max_h)
+        산출 → 면별 비율 유지 확대(scale = min(max_w/w, max_h/h)) + 흰 배경
+        캔버스 중앙 배치. 모든 면(순백·폴백 포함) 페이지 크기 = 캔버스.
+        BBox 좌표는 캐시→픽스→캔버스 2단계 동일 변환(텍스트 위치 오차 0%):
+        x_pix = x_cache * (w/ext_w), x' = pad_x + x_pix * scale.
+        off면 면별 ext['width']/['height'] (순백은 DEFAULT_W/H) 유지.
     """
     from reportlab.pdfgen import canvas
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
     pdfmetrics.registerFont(TTFont(FONT_NAME, FONT_PATH))
+
+    if normalize_size not in NORMALIZE_SIZE_MODES:
+        raise ValueError(
+            f'normalize_size 오류: {normalize_size!r} (허용: {NORMALIZE_SIZE_MODES})')
 
     runaway_pages = set(runaway_pages or [])
     # #36: 사전 스캔 — 순백/폴백 면 분류 (white_stats 1회 계산 재사용)
@@ -442,6 +476,27 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
         log(f'  WARNING: BBox 캐시 이상(없음/오류/0줄) {len(fallback_pgs)}면 — '
             f'이미지만 삽입 폴백: {fallback_pgs[:20]}')
 
+    # P01-02-17 v2: 크기 표준화 기준 캔버스 (cheap scan — size만 읽기)
+    canvas_wh = None
+    img_sizes = {}
+    size_norm_stats = {'mode': normalize_size}
+    if normalize_size == 'max':
+        from PIL import Image as _PILImage
+        sizes = []
+        for pg, img in page_imgs:
+            with _PILImage.open(img) as _im:
+                sz = _im.size
+            sizes.append((pg, sz))
+            img_sizes[pg] = sz
+        cw, ch, cpg = compute_canvas_size(sizes)
+        canvas_wh = (cw, ch)
+        size_norm_stats.update({
+            'canvas_w': cw, 'canvas_h': ch, 'canvas_page': cpg,
+            'upscaled': 0, 'same': 0, 'downscaled': 0,
+            'scale_min': None, 'scale_max': None, 'scale_mean': None,
+        })
+        log(f'  크기 표준화: 캔버스 ({cw}, {ch}) — 결정 면 {cpg}')
+
     c = canvas.Canvas(out_path)
     c.setAuthor('pdfrend')
     c.setTitle(f'{doc_id} searchable PDF')
@@ -449,42 +504,78 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
     stats_tot = {'lines': 0, 'mapped': 0, 'line_fallback': 0, 'white': 0,
                  'no_bbox_fallback': 0}
     fallback_set = set(fallback_pgs)
+    size_page = {}  # 면별 정규화 메타 (scale/pad) — BBox 변환에 사용
+    scale_vals = []
 
     for (pg, img), stats in zip(page_imgs, prescan):
-        # P01-02-16: 면별 후처리 (enhance → trim). both off면 원본 경로 그대로.
+        # P01-02-16 후처리 + P01-02-17 v2 순서: trim → enhance (+캔버스 정규화).
+        # all off면 원본 경로 그대로.
         drawable = _postprocess_page(img, pg, cache, enhance_mode, trim_mode,
-                                     post_stats)
-        if is_white(stats):
+                                     post_stats, canvas_wh=canvas_wh,
+                                     size_page=size_page)
+        if canvas_wh is not None:
+            W, H = canvas_wh
+            nmeta = size_page.get(str(pg), {})
+            nscale = nmeta.get('scale', 1.0)
+            pad_x = nmeta.get('pad_x', 0.0)
+            pad_y = nmeta.get('pad_y', 0.0)
+            scale_vals.append(nscale)
+            if nscale > 1.0001:
+                size_norm_stats['upscaled'] += 1
+            elif nscale < 0.9999:
+                size_norm_stats['downscaled'] += 1
+            else:
+                size_norm_stats['same'] += 1
+        elif is_white(stats):
             W, H = DEFAULT_W, DEFAULT_H
-            c.setPageSize((W, H))
-            c.drawImage(drawable, 0, 0, width=W, height=H, preserveAspectRatio=False)
+        elif pg in fallback_set:
+            W, H = DEFAULT_W, DEFAULT_H
+        else:
+            ext = cache.get(str(pg))
+            W = ext['width'] or DEFAULT_W
+            H = ext['height'] or DEFAULT_H
+        c.setPageSize((W, H))
+        c.drawImage(drawable, 0, 0, width=W, height=H,
+                    preserveAspectRatio=False)
+        if is_white(stats):
             stats_tot['white'] += 1
             log(f'  면 {pg}: 순백 스킵 (텍스트 레이어 비움)')
             c.showPage()
             continue
         if pg in fallback_set:
             # #36: 이미지 전용 삽입 (텍스트 레이어 비움) — 책 전체 중단 없음
-            W, H = DEFAULT_W, DEFAULT_H
-            c.setPageSize((W, H))
-            c.drawImage(drawable, 0, 0, width=W, height=H, preserveAspectRatio=False)
             stats_tot['no_bbox_fallback'] += 1
             log(f'  면 {pg}: BBox 캐시 이상 — 이미지 전용 삽입 '
                 f'(텍스트 레이어 비움)')
             c.showPage()
             continue
         ext = cache.get(str(pg))
-        W = ext['width'] or DEFAULT_W
-        H = ext['height'] or DEFAULT_H
-        ordered = reading_order(ext['lines'], W)
+        # reading_order는 캐시 좌표계 기준 (gutter 감지 비율 — 면별 ext 너비)
+        ordered = reading_order(ext['lines'], ext['width'] or DEFAULT_W)
         pepper_text = load_pepper_text(pepper_dir, pg)
         if pg in runaway_pages:
             placements, meta = ocria_fallback_placements(ordered)
         else:
             placements, meta = align_page(ordered, pepper_text)
-        c.setPageSize((W, H))
-        c.drawImage(drawable, 0, 0, width=W, height=H, preserveAspectRatio=False)
         for pl in placements:
-            draw_invisible_text(c, pl['bbox'], pl['text'], W, H)
+            bbox = pl['bbox']
+            if canvas_wh is not None:
+                # 캐시 좌표계 → 이미지 픽스 좌표계 (면별 원본 픽스/캐시 비율)
+                # — 면별 원본 픽스 크기 기준이어야 함 (캔버스 아님):
+                #   x_pix = x_cache * (w_px / ext_w)
+                w_px, h_px = img_sizes[pg]
+                ext_w = ext['width'] or DEFAULT_W
+                ext_h = ext['height'] or DEFAULT_H
+                kx = w_px / ext_w
+                ky = h_px / ext_h
+                bbox = {
+                    'x': bbox['x'] * kx, 'y': bbox['y'] * ky,
+                    'width': bbox['width'] * kx, 'height': bbox['height'] * ky,
+                    'text': bbox.get('text'),
+                }
+                # 픽스 → 캔버스 (이미지 배치와 동일 scale·pad)
+                bbox = transform_bbox(bbox, nscale, pad_x, pad_y)
+            draw_invisible_text(c, bbox, pl['text'], W, H)
         stats_tot['lines'] += meta['n_lines']
         stats_tot['mapped'] += meta['mapped']
         stats_tot['line_fallback'] += meta['fallback']
@@ -494,6 +585,15 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
 
     c.save()
     log(f'PDF 저장: {out_path} ({os.path.getsize(out_path):,} bytes)')
+    if scale_vals:
+        size_norm_stats['scale_min'] = round(min(scale_vals), 4)
+        size_norm_stats['scale_max'] = round(max(scale_vals), 4)
+        size_norm_stats['scale_mean'] = round(
+            sum(scale_vals) / len(scale_vals), 4)
+    if post_stats is not None:
+        post_stats['size_normalize'] = size_norm_stats
+        if canvas_wh is not None:
+            post_stats['size_page'] = size_page
     return stats_tot
 
 
@@ -1116,7 +1216,8 @@ def move_original(kind, path, yymmdd, success):
 
 
 def process_job(kind, path, yymmdd, dry_run=False,
-                enhance_mode='off', trim_mode='off', mode='service'):
+                enhance_mode='off', trim_mode='off', mode='service',
+                normalize_size='off'):
     """단일 잡 처리: 면 추출 → Phase 1(GPU) → Phase 2(CPU) → 검증 → 이동.
 
     안전장치: ALL PASS 시에만 req_done 이동 / 실패 시 req_fail 이동(원본 보존).
@@ -1126,6 +1227,7 @@ def process_job(kind, path, yymmdd, dry_run=False,
       enhance_mode: 흰종이 보정 off|auto|strong.
       trim_mode   : 그림자 마스킹 off|auto.
       mode        : service|analysis (analysis는 후처리 통계 수집).
+    P01-02-17 v2: normalize_size — 크기 표준화 off|max (기본 off).
     재생성 경로: out_pdf 기존 존재 시 _old-YYMMDD.NO 백업 후 덮어쓰기.
     반환: 결과 dict.
     """
@@ -1193,7 +1295,8 @@ def process_job(kind, path, yymmdd, dry_run=False,
                                   doc_id, build_ver, runaway_pages=set(runaway),
                                   enhance_mode=enhance_mode,
                                   trim_mode=trim_mode,
-                                  post_stats=post_stats),
+                                  post_stats=post_stats,
+                                  normalize_size=normalize_size),
                 JOB_TIMEOUT, 'PDF 조립'),
             'PDF 조립')
         log(f'조립 통계: {stats}')
@@ -1231,6 +1334,37 @@ def _percentile(values, q):
     s = sorted(values)
     idx = min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))
     return s[idx]
+
+
+def _brightness_summary(enhance_metrics):
+    """enhance_metrics → 적용 면 before/after 밝기 지표 중앙값 요약 (P01-02-17 v2).
+
+    반환: {'pages', 'before': {p50,p90,p95,p99,bg_med}, 'after': {...}}
+    적용 면이 없으면 None.
+    """
+    keys = ('p50', 'p90', 'p95', 'p99', 'bg_med')
+    before_vals = {k: [] for k in keys}
+    after_vals = {k: [] for k in keys}
+    for info in (enhance_metrics or {}).values():
+        m = (info or {}).get('metrics') or {}
+        b = m.get('before')
+        a = m.get('after')
+        if not b or not a:
+            continue
+        for k in keys:
+            if k in b:
+                before_vals[k].append(float(b[k]))
+            if k in a:
+                after_vals[k].append(float(a[k]))
+    if not before_vals['p50']:
+        return None
+    return {
+        'pages': len(before_vals['p50']),
+        'before': {k: round(_percentile(v, 0.50), 1)
+                   for k, v in before_vals.items()},
+        'after': {k: round(_percentile(v, 0.50), 1)
+                  for k, v in after_vals.items()},
+    }
 
 
 def _write_analysis_report(book_dir, report):
@@ -1274,6 +1408,16 @@ def _write_analysis_report(book_dir, report):
     lines.append(f"- 스킵·표지/컬러 사진(skip_color): {enh.get('skip_color', 0)}면")
     lines.append(f"- 스킵·균일 스캔(skip_uniform): {enh.get('skip_uniform', 0)}면")
     lines.append('')
+    br = report.get('brightness')
+    if br:
+        lines.append(f"### 밝기 전/후 (적용 {br.get('pages', 0)}면 중앙값)")
+        lines.append('')
+        lines.append('| 지표 | 전(before) | 후(after) |')
+        lines.append('| --- | --- | --- |')
+        for k in ('p50', 'p90', 'p95', 'p99', 'bg_med'):
+            lines.append(f"| {k} | {br.get('before', {}).get(k, 0)} "
+                         f"| {br.get('after', {}).get(k, 0)} |")
+        lines.append('')
     lines.append('## 4. 동적 그림자 마스킹 (mask_border_shadow)')
     lines.append('')
     lines.append('| 면 | 평균(px) | 최대(px) |')
@@ -1282,19 +1426,34 @@ def _write_analysis_report(book_dir, report):
         lines.append(f"| {side} | {trim.get(f'{side}_avg', 0):.1f} "
                      f"| {trim.get(f'{side}_max', 0)} |")
     lines.append('')
-    lines.append('## 5. 기울기 각도 (skew_deg, 측정 전용)')
+    sn = report.get('size_normalize', {'mode': 'off'})
+    lines.append('## 5. 크기 표준화 (normalize_size)')
+    lines.append('')
+    if sn.get('mode') == 'off':
+        lines.append('- 모드: off (면별 원본 크기 유지)')
+    else:
+        lines.append(f"- 모드: {sn.get('mode')} · 기준 캔버스: "
+                     f"({sn.get('canvas_w', 0)}, {sn.get('canvas_h', 0)}) "
+                     f"· 결정 면: {sn.get('canvas_page', '-')}")
+        lines.append(f"- 확대(scale>1): {sn.get('upscaled', 0)}면 · "
+                     f"동일(scale≈1): {sn.get('same', 0)}면 · "
+                     f"축소(scale<1): {sn.get('downscaled', 0)}면")
+        lines.append(f"- 스케일 min/max/mean: {sn.get('scale_min', '-')} / "
+                     f"{sn.get('scale_max', '-')} / {sn.get('scale_mean', '-')}")
+    lines.append('')
+    lines.append('## 6. 기울기 각도 (skew_deg, 측정 전용)')
     lines.append('')
     lines.append(f"- 중앙값: {skew.get('median', 0):.2f}도")
     lines.append(f"- 95%: {skew.get('p95', 0):.2f}도")
     lines.append(f"- 최대(절대값): {skew.get('max_abs', 0):.2f}도")
     lines.append('')
-    lines.append('## 6. 예외 면 목록')
+    lines.append('## 7. 예외 면 목록')
     lines.append('')
     lines.append(f"- no_bbox_fallback: {report.get('no_bbox_fallback', [])}")
     lines.append(f"- 순백(white): {report.get('white_pgs', [])}")
     lines.append(f"- 폭주(runaway): {report.get('runaway_pgs', [])}")
     lines.append('')
-    lines.append('## 7. 검증')
+    lines.append('## 8. 검증')
     lines.append('')
     lines.append(f"- all_pass: {report.get('all_pass')}")
     lines.append(f"- 페이지 수: {report.get('pages')}")
@@ -1307,8 +1466,8 @@ def _write_analysis_report(book_dir, report):
 
 
 def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
-                 mode='service'):
-    """기존 책 폴더 CPU 전용 재조립 (P01-02-16 프로토타입).
+                 mode='service', normalize_size='off'):
+    """기존 책 폴더 CPU 전용 재조립 (P01-02-16 프로토타입 · P01-02-17 v2).
 
     전제: book_dir 안에 _pepper_cache/ + _bbox_cache.json + verify.json +
     {book}_byImg.pdf 존재. OCR(GPU) 재실행 없음 — 캐시만 재사용.
@@ -1317,7 +1476,7 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
       0) verify.json → 원본 zip 경로(moved_to) 확인 (zip 무변경, 읽기 전용)
       1) zip → 면 이미지 임시 추출 (_pages, 처리 후 rmtree)
       2) 기존 _byImg.pdf → _old-YYMMDD.NO 백업 (backup_with_old_version)
-      3) build_pdf(enhance/trim 옵션) → 정식명 _byImg.pdf 재저장
+      3) build_pdf(enhance/trim/normalize 옵션) → 정식명 _byImg.pdf 재저장
       4) verify_pdf 검증
       5) mode=analysis면 _analysis_report.md/.json 생성
     반환: 결과 dict.
@@ -1326,6 +1485,8 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
         raise ValueError(f'enhance_mode 오류: {enhance_mode!r}')
     if trim_mode not in TRIM_MODES:
         raise ValueError(f'trim_mode 오류: {trim_mode!r}')
+    if normalize_size not in NORMALIZE_SIZE_MODES:
+        raise ValueError(f'normalize_size 오류: {normalize_size!r}')
     if mode not in ('service', 'analysis'):
         raise ValueError(f'mode 오류: {mode!r}')
 
@@ -1339,7 +1500,7 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
     if not zip_path or not os.path.isfile(zip_path):
         raise RuntimeError(f'원본 zip 경로 확인 불가(moved_to): {zip_path}')
     log(f'=== 재조립 시작 {book} (enhance={enhance_mode} trim={trim_mode} '
-        f'mode={mode}) ===')
+        f'normalize={normalize_size} mode={mode}) ===')
     log(f'  원본 zip(읽기 전용): {zip_path}')
 
     pepper_dir = os.path.join(book_dir, '_pepper_cache')
@@ -1347,7 +1508,7 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
     extract_dir = os.path.join(book_dir, '_pages')
     out_pdf = os.path.join(book_dir, f'{book}_byImg.pdf')
     doc_id = vjson.get('doc_id', f'DOC-{book}-rebuild')
-    build_ver = 'rebuild-v1-p010216'
+    build_ver = 'rebuild-v2-p010217'
 
     t_total0 = time.time()
     page_imgs = None
@@ -1390,7 +1551,8 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
         stats = build_pdf(page_imgs, out_pdf, cache, pepper_dir, doc_id,
                           build_ver, runaway_pages=set(runaway),
                           enhance_mode=enhance_mode, trim_mode=trim_mode,
-                          post_stats=post_stats)
+                          post_stats=post_stats,
+                          normalize_size=normalize_size)
         t_build = time.time() - t0
         log(f'  재조립 완료: {t_build:.1f}초 ({t_build / n_pages:.3f}초/면)')
 
@@ -1455,7 +1617,11 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
                     'skip_color': enh_counts.get('skip_color', 0),
                     'skip_uniform': enh_counts.get('skip_uniform', 0),
                 },
+                'brightness': _brightness_summary(
+                    (post_stats or {}).get('enhance_metrics')),
                 'trim': trim_summary,
+                'size_normalize': (post_stats or {}).get(
+                    'size_normalize', {'mode': normalize_size}),
                 'skew': {
                     'median': round(_percentile(skew_vals, 0.50), 2),
                     'p95': round(_percentile(skew_vals, 0.95), 2),
@@ -1491,10 +1657,11 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
 
 
 def run_batch(limit=None, dry_run=False, enhance_mode='off', trim_mode='off',
-              mode='service'):
+              mode='service', normalize_size='off'):
     """--run 엔트리: discover_jobs → 잡별 process_job → 요약.
 
     P01-02-16 후처리 옵션은 잡별 process_job으로 전달 (기본 off — 기존 동작).
+    P01-02-17 v2: normalize_size도 동일하게 전달 (기본 off).
     exit code: 전 잡 ALL PASS → 0 / 실패·예외 잡 1개 이상 → 2.
     """
     yymmdd = time.strftime('%y%m%d')
@@ -1513,7 +1680,7 @@ def run_batch(limit=None, dry_run=False, enhance_mode='off', trim_mode='off',
         try:
             res = process_job(kind, path, yymmdd, dry_run=dry_run,
                               enhance_mode=enhance_mode, trim_mode=trim_mode,
-                              mode=mode)
+                              mode=mode, normalize_size=normalize_size)
             results.append(res)
             if not dry_run and not res.get('all_pass'):
                 n_fail += 1
@@ -1611,23 +1778,26 @@ def run_smoke(work_dir):
 def _parse_postprocess_opts(args):
     """P01-02-16 후처리 CLI 옵션 파싱 (수동 argv — 기존 파싱 스타일 유지).
 
-    --enhance-paper off|auto|strong (기본 off)
-    --trim-shadow   off|auto        (기본 off)
-    --mode          service|analysis (기본 service)
+    --enhance-paper  off|auto|strong (기본 off)
+    --trim-shadow    off|auto        (기본 off)
+    --mode           service|analysis (기본 service)
+    --normalize-size off|max         (기본 off — P01-02-17 v2 크기 표준화)
 
-    반환: (enhance_mode, trim_mode, mode, err) — err가 None이면 성공.
+    반환: (enhance_mode, trim_mode, mode, normalize_size, err)
+    — err가 None이면 성공.
     """
     enhance_mode = 'off'
     trim_mode = 'off'
     mode = 'service'
+    normalize_size = 'off'
     if '--enhance-paper' in args:
         i = args.index('--enhance-paper')
         try:
             enhance_mode = args[i + 1]
         except IndexError:
-            return None, None, None, '--enhance-paper 뒤 값 필요 (off|auto|strong)'
+            return None, None, None, None, '--enhance-paper 뒤 값 필요 (off|auto|strong)'
         if enhance_mode not in ENHANCE_MODES:
-            return None, None, None, (
+            return None, None, None, None, (
                 f'--enhance-paper 값 오류: {enhance_mode!r} '
                 f'(허용: {ENHANCE_MODES})')
     if '--trim-shadow' in args:
@@ -1635,20 +1805,30 @@ def _parse_postprocess_opts(args):
         try:
             trim_mode = args[i + 1]
         except IndexError:
-            return None, None, None, '--trim-shadow 뒤 값 필요 (off|auto)'
+            return None, None, None, None, '--trim-shadow 뒤 값 필요 (off|auto)'
         if trim_mode not in TRIM_MODES:
-            return None, None, None, (
+            return None, None, None, None, (
                 f'--trim-shadow 값 오류: {trim_mode!r} (허용: {TRIM_MODES})')
     if '--mode' in args:
         i = args.index('--mode')
         try:
             mode = args[i + 1]
         except IndexError:
-            return None, None, None, '--mode 뒤 값 필요 (service|analysis)'
+            return None, None, None, None, '--mode 뒤 값 필요 (service|analysis)'
         if mode not in ('service', 'analysis'):
-            return None, None, None, (
+            return None, None, None, None, (
                 f'--mode 값 오류: {mode!r} (허용: service|analysis)')
-    return enhance_mode, trim_mode, mode, None
+    if '--normalize-size' in args:
+        i = args.index('--normalize-size')
+        try:
+            normalize_size = args[i + 1]
+        except IndexError:
+            return None, None, None, None, '--normalize-size 뒤 값 필요 (off|max)'
+        if normalize_size not in NORMALIZE_SIZE_MODES:
+            return None, None, None, None, (
+                f'--normalize-size 값 오류: {normalize_size!r} '
+                f'(허용: {NORMALIZE_SIZE_MODES})')
+    return enhance_mode, trim_mode, mode, normalize_size, None
 
 
 def main():
@@ -1689,13 +1869,14 @@ def main():
             except (IndexError, ValueError):
                 log(f'ERROR: --limit 뒤 정수 필요: {args}')
                 sys.exit(1)
-        enhance_mode, trim_mode, mode, err = _parse_postprocess_opts(args)
+        enhance_mode, trim_mode, mode, normalize_size, err = \
+            _parse_postprocess_opts(args)
         if err:
             log(f'ERROR: {err}')
             sys.exit(1)
         sys.exit(run_batch(limit=limit, dry_run=dry_run,
                            enhance_mode=enhance_mode, trim_mode=trim_mode,
-                           mode=mode))
+                           mode=mode, normalize_size=normalize_size))
     elif '--rebuild' in args:
         ri = args.index('--rebuild')
         try:
@@ -1703,13 +1884,15 @@ def main():
         except IndexError:
             log(f'ERROR: --rebuild 뒤 책 폴더 경로 필요: {args}')
             sys.exit(1)
-        enhance_mode, trim_mode, mode, err = _parse_postprocess_opts(args)
+        enhance_mode, trim_mode, mode, normalize_size, err = \
+            _parse_postprocess_opts(args)
         if err:
             log(f'ERROR: {err}')
             sys.exit(1)
         try:
             res = rebuild_book(book_dir, enhance_mode=enhance_mode,
-                               trim_mode=trim_mode, mode=mode)
+                               trim_mode=trim_mode, mode=mode,
+                               normalize_size=normalize_size)
         except Exception as e:  # noqa: BLE001
             log(f'재조립 실패: {e}')
             sys.exit(2)
@@ -1728,6 +1911,7 @@ def main():
         log('               후처리 옵션(기본 off — 기존 동작 보존):')
         log('               --enhance-paper off|auto|strong  (흰종이 보정)')
         log('               --trim-shadow off|auto           (그림자 마스킹)')
+        log('               --normalize-size off|max         (크기 표준화)')
         log('               --mode service|analysis          (analysis: 보고서)')
         sys.exit(0)
 
