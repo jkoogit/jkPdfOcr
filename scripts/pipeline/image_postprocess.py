@@ -1,12 +1,18 @@
 # -*- coding: utf-8 -*-
-r"""image_postprocess.py — 스캔 이미지 후처리 (P01-02-16 · 이슈 #41 1차 프로토타입).
+r"""image_postprocess.py — 스캔 이미지 후처리 (P01-02-16 · 이슈 #41).
 
 순수 CPU 결정론적 로직 (Pillow + NumPy만 사용 — GPU/LLM 없음):
   - enhance_paper()          : 흰종이 보정 — 배경 조명 맵 추정 → 원본 ÷ 배경지도 × 255
+                               + auto 순백화 레벨 스트레치 (P01-02-17 v2)
   - mask_border_shadow()     : 동적 그림자·검은 띠 마스킹 — BBox + 20px 하드 보호선,
                                #FFFFFF 흰색 마스킹 (크롭 없음 → BBox 좌표 오차 0%)
+                               + 1px 조기 break 제거·밴드 완충 (P01-02-17 v2)
+  - postprocess_page_image() : trim → enhance 공용 순서 파이프라인 (P01-02-17 v2)
   - estimate_skew_deg()      : 면 기울기 측정 (분석 보고서 기록용 — 보정 미적용)
   - backup_with_old_version(): _old-YYMMDD.NO 리네임 백업 (덮어쓰기 방지)
+  - compute_canvas_size()    : 크기 표준화 기준 캔버스 (P01-02-17 v2)
+  - normalize_to_canvas()    : 비율 유지 확대 + 흰 캔버스 중앙 배치 (v2)
+  - transform_bbox()         : BBox 좌표 동일 변환 — 텍스트 위치 오차 0% (v2)
 
 설계 원칙:
   - auto 판정 안전장치: 표지·전면 컬러 사진 면 스킵 / 이미 균일한 최근 스캔본 생략 /
@@ -25,6 +31,7 @@ from PIL import Image, ImageFilter
 # ---------------------------------------------------------------------------
 ENHANCE_MODES = ('off', 'auto', 'strong')
 TRIM_MODES = ('off', 'auto')
+NORMALIZE_SIZE_MODES = ('off', 'max')  # P01-02-17: 크기 표준화 (기본 off)
 
 # 흰종이 보정 auto 판정 임계값
 COLOR_RATIO_SKIP = 0.12     # 컬러 화소 비율 >= 12% → 표지·컬러 사진 면 스킵
@@ -36,6 +43,17 @@ BG_FLOOR = 40.0             # 배경지도 하한 (나눗셈 폭주 방지)
 CHROMA_THRESHOLD = 30       # 컬러 화소 판정 (max(R,G,B)-min(R,G,B) >= 30)
 BRIGHT_LUM = 240            # 밝은 배경 화소 판정 (휘도 >= 240)
 
+# P01-02-17: auto 순백화 레벨 스트레치 (soft knee)
+AUTO_HI_PCT = 92.0          # 백지점: 밝은 배경 백분위 (p90~p95 사이)
+AUTO_MIN_RANGE = 8.0        # hi-lo < 8 → 스트레치 생략 (divide 결과 유지)
+AUTO_WHITE_SKIP = 0.85      # 흰(>=250) 화소 비율 > 85% → 스트레치 생략
+# P01-02-17-01: 흑점은 전체 면적 백분위가 아니라 잉크 분포(Otsu) 기준.
+#   잉크가 면적 1.5% 미만이면 p1.5가 배경 근처로 튐 → 본문 획을 배경 휘도로
+#   끌어올리는 결함(323면 lo=232.8). 잉크 하단(가장 어두운 잉크)을 흑점으로.
+AUTO_INK_MIN_RATIO = 0.002  # 잉크 클래스 최소 면적 비율 (미만 → 스트레치 생략)
+AUTO_INK_MAX_RATIO = 0.20   # 잉크 클래스 최대 면적 비율 (초과 → 안전 생략)
+AUTO_SAT_MAX_RATIO = 0.95   # 스트레치 적용 화소(lum>lo)의 255 포화 비율 상한
+
 # 그림자 마스킹
 SAFE_MARGIN_PX = 20         # BBox 하드 보호선 (최소 안전 여백)
 MAX_SCAN_PX = 120           # 그림자 스캔 최대 깊이 (여유)
@@ -43,6 +61,8 @@ TIGHT_SCAN_PX = 40          # 그림자 스캔 타이트 깊이
 SHADOW_DELTA = 25.0         # 그림자 판정: 면 기준 휘도 대비 -25
 BLACK_ABS = 140.0           # 검은 띠 절대 판정: 밴드 평균 휘도 < 140
 SHADOW_MIN_RUN = 3          # 그림자 판정 최소 연속 밴드 수 (노이즈 방지)
+BRIGHT_TOLERANCE_PX = 5     # P01-02-17: 연속 비어두움 밴드 허용 완충 (1px 조기 break 제거)
+BAND_SMOOTH_WIN = 3         # P01-02-17: 밴드 판정 노이즈 완화 이동평균 창
 
 # 기울기 측정
 SKEW_MAX_SIDE = 800         # 측정 전 다운스케일 장변
@@ -119,6 +139,96 @@ def _strong_whiten(arr):
     return (arr - lo) * (255.0 / (hi - lo))
 
 
+def _lum_percentiles(lum):
+    """휘도 배열 → 백분위 지표 dict (p50/p90/p95/p99, 반올림 1자리)."""
+    return {
+        'p50': round(float(np.percentile(lum, 50)), 1),
+        'p90': round(float(np.percentile(lum, 90)), 1),
+        'p95': round(float(np.percentile(lum, 95)), 1),
+        'p99': round(float(np.percentile(lum, 99)), 1),
+    }
+
+
+def _ink_black_point(lum):
+    """잉크 분포 기반 흑점 lo (P01-02-17-01).
+
+    전체 면적 백분위(p1.5)는 잉크가 면적 1.5% 미만이면 배경 근처로 튐 →
+    본문 획을 배경 휘도로 끌어올림(323면 lo=232.8 결함). Otsu 이봉분리(잉크
+    vs 배경)로 잉크 클래스(임계값 이하)의 하단(가장 어두운 잉크)을 흑점으로
+    삼는다 — 스트레치에서 lum<=lo 구간은 원본 보존되므로 가장 어두운 잉크가
+    밝아지지 않는다.
+
+    반환: lo (float) 또는 안전 생략 시 None:
+      - 잉크 클래스 면적 < AUTO_INK_MIN_RATIO(0.2%) → 잉크 없음/불명확
+      - 잉크 클래스 면적 > AUTO_INK_MAX_RATIO(20%) → 안전 생략
+      - 잉크 클래스 내 휘도 범위 < 1 → 분리 불명확
+    """
+    thr = _otsu_threshold(np.clip(lum, 0, 255).astype(np.uint8))
+    dark = lum[lum <= thr]
+    n_min = max(50, int(lum.size * AUTO_INK_MIN_RATIO))
+    n_max = int(lum.size * AUTO_INK_MAX_RATIO)
+    if dark.size < n_min or dark.size > n_max:
+        return None
+    lo = float(dark.min())
+    hi = float(dark.max())
+    if hi - lo < 1.0:
+        return None
+    return lo
+
+
+def _soft_white_stretch(arr, lum):
+    """auto 모드 순백화 레벨 스트레치 (soft knee) — divide 결과 휘도 위에서.
+
+    P01-02-17-01 수정: 어두운 본문 획을 밝히지 않는다.
+      - lum <= lo : 원본 휘도 보존 (gain=1) — 가장 어두운 잉크가 배경으로
+        끌어올려지는 결함 제거 (구현은 lo+smoothstep*… 였음 → lo=232.8에서
+        획이 회색화).
+      - lo < lum < hi : smoothstep(t)=3t^2-2t^3 단조 증가 → hi에서 255 수렴.
+      - lum >= hi : 255 완전 포화 — 배경이 회색으로 남지 않게 함.
+    흑점 lo = _ink_black_point (Otsu 잉크 하단) — 전체 면적 p1.5 아님.
+    연속 톤 스트레치(이진화 아님) — 획 보존.
+
+    생략 조건 (divide 결과 유지 — 본문 획 유실/뭉개짐 방지):
+      - 잉크 분포 불명확 (_ink_black_point None)
+      - 흰(>=250) 화소 비율 > AUTO_WHITE_SKIP(85%) — 이미 순백 수렴
+      - hi - lo < AUTO_MIN_RANGE(8) — 스트레치할 동적 범위 부족
+      - 스트레치 적용 화소(lum>lo)의 255 포화 비율 > AUTO_SAT_MAX_RATIO(95%)
+        — 배경 자연 백색은 제외(적용 화소 기준)해야 이미 흰 면에서 잉크가
+        보존되는데 가드가 과도하게 작동해 스트레치 자체를 생략하지 않는다.
+
+    색조 보존: 휘도비 gain = L_out / max(L_in, 1)을 RGB 채널에 곱한다.
+
+    반환: (out_arr, stretch_info) — stretch_info 생략 시 (None, None).
+    """
+    hi = float(np.percentile(lum, AUTO_HI_PCT))
+    lo = _ink_black_point(lum)
+    if lo is None:
+        return None, None
+    if hi - lo < AUTO_MIN_RANGE:
+        return None, None
+    white_ratio = float((lum >= 250.0).mean())
+    if white_ratio > AUTO_WHITE_SKIP:
+        return None, None
+    t = np.clip((lum - lo) / (hi - lo), 0.0, 1.0)
+    t_s = t * t * (3.0 - 2.0 * t)  # smoothstep soft knee (lo~hi)
+    lum_out = np.where(lum >= hi, 255.0,
+                       np.where(lum <= lo, lum, lo + t_s * (255.0 - lo)))
+    # 포화 가드: 스트레치가 실제로 적용된 화소(lum>lo) 중 255 포화 비율.
+    #   lum<=lo(잉크)는 보존되므로 포화 위험은 lo~hi 구간의 밝은 화에만 존재.
+    #   배경 자연 백색(lum>=hi)은 카운트 제외 — 이미 흰 면에서 가드 과도작동 방지.
+    applied = lum > lo
+    n_applied = int(applied.sum())
+    sat_applied = float((lum_out[applied] >= 255.0).mean()) if n_applied else 0.0
+    if n_applied > 0 and sat_applied > AUTO_SAT_MAX_RATIO:
+        return None, None
+    gain = lum_out / np.maximum(lum, 1.0)
+    out = np.clip(arr * gain[:, :, None], 0.0, 255.0)
+    return out, {'lo': round(lo, 1), 'hi': round(hi, 1),
+                 'white_ratio': round(white_ratio, 4),
+                 'sat255_applied': round(sat_applied, 4),
+                 'applied_ratio': round(float(applied.mean()), 4)}
+
+
 # ---------------------------------------------------------------------------
 # 1. 흰종이 보정
 # ---------------------------------------------------------------------------
@@ -132,10 +242,24 @@ def enhance_paper(img, mode='auto'):
                        오래된 촬영본 본문 면만 보정 적용
              'strong' — 자동 판정 없는 명시적 강보정 (정규화 + 순백화 스트레치)
 
+    P01-02-17 v2: auto 에도 부드러운 순백화 레벨 스트레치(_soft_white_stretch)를
+    추가 — divide 결과 휘도 위에서 hi(백분위) 이상을 255로 수렴시켜 배경이
+    회색으로 남지 않게 함. strong 은 기존 _strong_whiten(p1~p99→0~255) 유지
+    (auto 보다 약하지 않은 더 강한 백화).
+
+    P01-02-17-01: before/after 메트릭 정정 —
+      - before = 원본(divide 전) 휘도 백분위 + 원본 배경 조명맵 중앙값
+      - after  = 최종 결과 휘도 백분위 + 최종 결과 배경 중앙값(재계산)
+      (구현은 before=divide후, bg_med=전후 동일값이라 '전/후' 표가 아님)
+
     반환: (out_img, info)
       out_img : PIL.Image (off면 입력과 동일 객체)
       info    : {'mode', 'action', 'metrics'}
                 action: 'applied' | 'skip_color' | 'skip_uniform' | 'off'
+                metrics: 판정 지표 + (적용 시) 'before'/'after' 밝기 지표
+                  {'p50','p90','p95','p99','bg_med'} — before.bg_med는 원본
+                  배경 조명맵 중앙값, after.bg_med는 최종 결과 배경 중앙값.
+                  skip이면 'after' 없음.
     """
     if mode not in ENHANCE_MODES:
         raise ValueError(f'enhance_paper mode 오류: {mode!r} (허용: {ENHANCE_MODES})')
@@ -148,6 +272,7 @@ def enhance_paper(img, mode='auto'):
     radius = max(15, min(h, w) // 12)
     bg = _background_map(gray, radius)
     metrics = _paper_metrics(arr, gray, bg)
+    metrics['bg_med'] = round(float(np.median(bg)), 1)  # 배경 조명맵 중앙값
 
     if mode == 'auto':
         action = _auto_enhance_action(metrics)
@@ -156,9 +281,28 @@ def enhance_paper(img, mode='auto'):
     else:  # strong
         action = 'applied'
 
+    # P01-02-17-01: before = 원본(divide 전) 휘도 + 원본 배경 조명맵 중앙값
+    metrics['before'] = _lum_percentiles(gray)
+    metrics['before']['bg_med'] = metrics['bg_med']
+
     out = _divide_by_background(arr, bg)
+    # divide 결과 클리프 — 255 초과 채널은 최종 출력에서도 clip되므로
+    # 정보 손실 없음. 스트레치 휘도 지표를 실제 출력 휘도와 일치시켜
+    # 채널 clip로 인한 배경 휘도 손실(p92 기준 미달)을 방지한다.
+    out = np.clip(out, 0.0, 255.0)
+    lum = _gray_of(out)
     if mode == 'strong':
         out = _strong_whiten(out)
+    else:  # auto: 순백화 레벨 스트레치 (생략 조건이면 divide 결과 유지)
+        stretched, sinfo = _soft_white_stretch(out, lum)
+        if stretched is not None:
+            out = stretched
+            metrics['stretch'] = sinfo
+    lum2 = _gray_of(out)
+    # P01-02-17-01: after = 최종 결과 휘도 + 최종 결과 배경 중앙값(재계산)
+    metrics['after'] = _lum_percentiles(lum2)
+    bg_after = _background_map(lum2, radius)
+    metrics['after']['bg_med'] = round(float(np.median(bg_after)), 1)
     out_img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode='RGB')
     return out_img, {'mode': mode, 'action': action, 'metrics': metrics}
 
@@ -209,25 +353,56 @@ def _band_stats(gray, side, depth):
     return float(band.mean()), float(band.std())
 
 
+def _band_smooth_arr(raw):
+    """밴드 평균 휘도 배열 → 3px 중앙 정렬 이동평균 (양 끝 반사 패딩)."""
+    limit = len(raw)
+    if limit <= 1:
+        return raw
+    pad = np.concatenate([raw[:1], raw, raw[-1:]])
+    return (pad[0:limit] + pad[1:limit + 1] + pad[2:limit + 2]) / 3.0
+
+
 def _shadow_depth(gray, side, protect_limit, ref_lum):
-    """한쪽 면 그림자 깊이 (px): 가장자리부터 연속 어두운 밴드 수.
+    """한쪽 면 그림자 깊이 (px): 가장자리부터의 어두운 밴드 합산 깊이.
 
     protect_limit: 스캔 상한 (보호선까지 — 그 이상은 스캔 금지).
     ref_lum: 면 기준 휘도 (중앙부 중앙값). 밴드 평균이 ref - SHADOW_DELTA
     미만이거나 BLACK_ABS 미만이면 어두운 밴드로 판정.
+
+    P01-02-17 v2: 1px 조기 break 제거 — 가장자리의 얇은 흰 테두리/노이즈
+    (연속 비어두움 밴드)를 BRIGHT_TOLERANCE_PX(5px)까지 완충 허용하고 계속
+    스캔한다. 곧바로 어두운 밴드가 다시 이어지면 합산(브리지된 밝은 px도
+    depth에 포함). 밴드 판정은 3px 이동평균으로 노이즈를 완화하되, 원시
+    밴드가 명확히 어두우면 희석에 상관없이 어두움 판정(시작 1px 과소검출
+    방지), 원시 밴드가 면 기준보다 밝으면 이동평균의 어두움 희석에도
+    카운트하지 않는다(끝 1px 과대검출 방지 — 흰 테두리/종이 보호).
+    depth = min(검출, limit) — BBox+SAFE_MARGIN_PX 보호선 절대 침범 금지.
     """
     limit = min(MAX_SCAN_PX, protect_limit)
-    run = 0
-    for d in range(limit):
-        mean, _std = _band_stats(gray, side, d)
-        dark = (mean < ref_lum - SHADOW_DELTA) or (mean < BLACK_ABS)
-        if dark:
-            run += 1
-        else:
-            break
-    if run < SHADOW_MIN_RUN:
+    if limit <= 0:
         return 0
-    return run
+    raw = np.empty(limit, dtype=np.float32)
+    for d in range(limit):
+        raw[d] = _band_stats(gray, side, d)[0]
+    smooth = _band_smooth_arr(raw)
+    dark = ((smooth < ref_lum - SHADOW_DELTA) | (smooth < BLACK_ABS)
+            | (raw < ref_lum - SHADOW_DELTA) | (raw < BLACK_ABS))
+    # 이동평균 희석 가드: 원시 밴드가 면 기준보다 밝으면(흰 테두리/종이)
+    # 평활값이 어둡게 판정되어도 그림자로 카운트하지 않는다.
+    dark &= ~(raw >= ref_lum - 5.0)
+    depth = 0
+    gap = 0
+    for d in range(limit):
+        if dark[d]:
+            depth = d + 1  # 브리지된 밝은 px 포함 — 마지막 어두운 밴드 끝
+            gap = 0
+        else:
+            gap += 1
+            if gap > BRIGHT_TOLERANCE_PX:
+                break  # 완충(5px) 초과 — 그림자 끝
+    if depth < SHADOW_MIN_RUN:
+        return 0
+    return depth
 
 
 def mask_border_shadow(img, bbox_bounds, mode='auto'):
@@ -305,6 +480,43 @@ def mask_border_shadow(img, bbox_bounds, mode='auto'):
     return out_img, {'mode': mode, 'action': 'applied', 'sides': sides,
                      'protected': (px0, py0, px1, py1),
                      'ref_lum': round(ref_lum, 1)}
+
+
+def postprocess_page_image(pil, bounds, enhance='off', trim='off'):
+    """면 이미지 후처리 공용 파이프라인 — trim → enhance 순서 (P01-02-17 v2).
+
+    순서 근거: 원본 휘도에서 mask_border_shadow로 그림자/검은 띠를 먼저
+    검출·#FFFFFF 마스킹한 뒤, 그 결과에 enhance_paper를 적용한다.
+    (조명 평탄화로 그림자가 옅어지기 전에 검출 — 1차 프로토타입의
+    enhance → trim 순서 버그 수정)
+
+    인자:
+      pil     : PIL.Image (원본 면)
+      bounds  : (min_x, min_y, max_x, max_y) 이미지 픽스 좌표계 텍스트 외곽
+                (그림자 마스킹 BBox+20px 보호선용). None이면 보호선 없음.
+      enhance : 'off'|'auto'|'strong' — enhance_paper 모드
+      trim    : 'off'|'auto' — mask_border_shadow 모드
+
+    반환: (out_img, einfo, tinfo)
+      einfo/tinfo: 각 함수의 info dict (off면 해당 모드 off info).
+      두 모드 모두 off면 입력과 동일 객체 반환 (기존 동작 보존).
+    """
+    if enhance not in ENHANCE_MODES:
+        raise ValueError(f'postprocess enhance 모드 오류: {enhance!r}')
+    if trim not in TRIM_MODES:
+        raise ValueError(f'postprocess trim 모드 오류: {trim!r}')
+    if enhance == 'off' and trim == 'off':
+        return pil, {'mode': 'off', 'action': 'off', 'metrics': {}}, \
+            {'mode': 'off', 'action': 'off',
+             'sides': {'top': 0, 'bottom': 0, 'left': 0, 'right': 0},
+             'protected': None, 'ref_lum': None}
+    # 1) trim 먼저 — 원본 휘도에서 그림자 검출 (enhance='off'이면 무변경 통과)
+    pil, tinfo = mask_border_shadow(pil, bounds, trim)
+    # 2) enhance 나중 — 마스킹된 결과에 흰종이 보정.
+    #    auto 판정 skip(skip_color/skip_uniform)이면 enhance는 무변경 —
+    #    trim 마스킹 결과는 보존된다 (enhance_paper가 입력 객체 반환).
+    pil, einfo = enhance_paper(pil, enhance)
+    return pil, einfo, tinfo
 
 
 # ---------------------------------------------------------------------------
@@ -394,3 +606,70 @@ def backup_with_old_version(path):
             raise RuntimeError(f'백업 번호 고갈: {path}')
     os.rename(path, candidate)
     return candidate
+
+
+# ---------------------------------------------------------------------------
+# 5. 크기 표준화 (P01-02-17 v2) — 면 크기 통일 + BBox 좌표 동일 변환
+# ---------------------------------------------------------------------------
+def compute_canvas_size(sizes):
+    """면 크기 목록 → 기준 캔버스 (max_w, max_h, 결정 면 번호).
+
+    기준: 넓이(w*h)가 가장 큰 면. 동률이면 결정론적 tie-break —
+    (넓이 내림차순, w 내림차순, h 내림차순, 면 번호 오름차순).
+
+    인자: sizes — [(면번호, (w, h)), ...] (면번호는 1-based 정수).
+    반환: (max_w, max_h, pg) — sizes가 비면 (0, 0, None).
+    """
+    if not sizes:
+        return 0, 0, None
+    best = None  # (-area, -w, -h, pg, w, h)
+    for pg, (w, h) in sizes:
+        key = (-int(w) * int(h), -int(w), -int(h), int(pg))
+        if best is None or key < best[0]:
+            best = (key, w, h, pg)
+    return int(best[1]), int(best[2]), best[3]
+
+
+def normalize_to_canvas(img, canvas_w, canvas_h):
+    """면 이미지 → 비율 유지 확대 + 흰 배경(#FFFFFF) 캔버스 중앙 배치.
+
+    scale = min(canvas_w/w, canvas_h/h) — 비율 유지 (확대/축소 모두 허용).
+    pad_x = (canvas_w - w*scale)/2, pad_y = (canvas_h - h*scale)/2 —
+    텍스트 레이어 좌표 변환(transform_bbox)과 동일한 패딩 공식.
+
+    반환: (out_img, scale, pad_x, pad_y)
+    """
+    if not isinstance(img, Image.Image):
+        raise TypeError(f'img는 PIL.Image여야 함: {type(img).__name__}')
+    w, h = img.size
+    if w <= 0 or h <= 0 or canvas_w <= 0 or canvas_h <= 0:
+        raise ValueError(f'크기 오류: img=({w},{h}) canvas=({canvas_w},{canvas_h})')
+    scale = min(canvas_w / float(w), canvas_h / float(h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    if abs(scale - 1.0) > 1e-9:
+        im = img.convert('RGB').resize((nw, nh), Image.LANCZOS)
+    else:
+        im = img.convert('RGB')
+    canvas = Image.new('RGB', (canvas_w, canvas_h), (255, 255, 255))
+    pad_x = (canvas_w - nw) / 2.0
+    pad_y = (canvas_h - nh) / 2.0
+    canvas.paste(im, (int(round(pad_x)), int(round(pad_y))))
+    return canvas, scale, pad_x, pad_y
+
+
+def transform_bbox(bbox, scale, pad_x, pad_y):
+    """BBox 좌표 dict → 캔버스 좌표계 동일 변환 (텍스트 위치 오차 0%).
+
+    x' = pad_x + x*scale, y' = pad_y + y*scale,
+    w' = w*scale, h' = h*scale — normalize_to_canvas의 이미지 배치와
+    동일한 scale·패딩을 써서 원본 면 기준 상대 위치가 정확히 보존된다.
+
+    반환: 새 dict (원본 불변).
+    """
+    out = dict(bbox)
+    out['x'] = pad_x + bbox['x'] * scale
+    out['y'] = pad_y + bbox['y'] * scale
+    out['width'] = bbox['width'] * scale
+    out['height'] = bbox['height'] * scale
+    return out
