@@ -45,9 +45,14 @@ BRIGHT_LUM = 240            # 밝은 배경 화소 판정 (휘도 >= 240)
 
 # P01-02-17: auto 순백화 레벨 스트레치 (soft knee)
 AUTO_HI_PCT = 92.0          # 백지점: 밝은 배경 백분위 (p90~p95 사이)
-AUTO_LO_PCT = 1.5           # 흑점: p1~p2 수준 (보수적 — 본문 대비 강화)
 AUTO_MIN_RANGE = 8.0        # hi-lo < 8 → 스트레치 생략 (divide 결과 유지)
 AUTO_WHITE_SKIP = 0.85      # 흰(>=250) 화소 비율 > 85% → 스트레치 생략
+# P01-02-17-01: 흑점은 전체 면적 백분위가 아니라 잉크 분포(Otsu) 기준.
+#   잉크가 면적 1.5% 미만이면 p1.5가 배경 근처로 튐 → 본문 획을 배경 휘도로
+#   끌어올리는 결함(323면 lo=232.8). 잉크 하단(가장 어두운 잉크)을 흑점으로.
+AUTO_INK_MIN_RATIO = 0.002  # 잉크 클래스 최소 면적 비율 (미만 → 스트레치 생략)
+AUTO_INK_MAX_RATIO = 0.20   # 잉크 클래스 최대 면적 비율 (초과 → 안전 생략)
+AUTO_SAT_MAX_RATIO = 0.95   # 스트레치 적용 화소(lum>lo)의 255 포화 비율 상한
 
 # 그림자 마스킹
 SAFE_MARGIN_PX = 20         # BBox 하드 보호선 (최소 안전 여백)
@@ -144,36 +149,84 @@ def _lum_percentiles(lum):
     }
 
 
+def _ink_black_point(lum):
+    """잉크 분포 기반 흑점 lo (P01-02-17-01).
+
+    전체 면적 백분위(p1.5)는 잉크가 면적 1.5% 미만이면 배경 근처로 튐 →
+    본문 획을 배경 휘도로 끌어올림(323면 lo=232.8 결함). Otsu 이봉분리(잉크
+    vs 배경)로 잉크 클래스(임계값 이하)의 하단(가장 어두운 잉크)을 흑점으로
+    삼는다 — 스트레치에서 lum<=lo 구간은 원본 보존되므로 가장 어두운 잉크가
+    밝아지지 않는다.
+
+    반환: lo (float) 또는 안전 생략 시 None:
+      - 잉크 클래스 면적 < AUTO_INK_MIN_RATIO(0.2%) → 잉크 없음/불명확
+      - 잉크 클래스 면적 > AUTO_INK_MAX_RATIO(20%) → 안전 생략
+      - 잉크 클래스 내 휘도 범위 < 1 → 분리 불명확
+    """
+    thr = _otsu_threshold(np.clip(lum, 0, 255).astype(np.uint8))
+    dark = lum[lum <= thr]
+    n_min = max(50, int(lum.size * AUTO_INK_MIN_RATIO))
+    n_max = int(lum.size * AUTO_INK_MAX_RATIO)
+    if dark.size < n_min or dark.size > n_max:
+        return None
+    lo = float(dark.min())
+    hi = float(dark.max())
+    if hi - lo < 1.0:
+        return None
+    return lo
+
+
 def _soft_white_stretch(arr, lum):
     """auto 모드 순백화 레벨 스트레치 (soft knee) — divide 결과 휘도 위에서.
 
-    백지점 hi = 밝은 배경 백분위(AUTO_HI_PCT) → hi 이상은 255로 수렴하는
-    단조 증가 스트레치. lo~hi 구간은 smoothstep(t)=3t^2-2t^3 soft knee,
-    hi 이상은 완전 포화(255) — 배경이 회색으로 남지 않게 함.
-    흑점 lo = AUTO_LO_PCT(보수적) — lo 미만은 무변경(본문 획 유실 방지),
-    lo~hi 는 연속 톤 스트레치(이진화 아님)로 어두운 본문 대비를 강화.
+    P01-02-17-01 수정: 어두운 본문 획을 밝히지 않는다.
+      - lum <= lo : 원본 휘도 보존 (gain=1) — 가장 어두운 잉크가 배경으로
+        끌어올려지는 결함 제거 (구현은 lo+smoothstep*… 였음 → lo=232.8에서
+        획이 회색화).
+      - lo < lum < hi : smoothstep(t)=3t^2-2t^3 단조 증가 → hi에서 255 수렴.
+      - lum >= hi : 255 완전 포화 — 배경이 회색으로 남지 않게 함.
+    흑점 lo = _ink_black_point (Otsu 잉크 하단) — 전체 면적 p1.5 아님.
+    연속 톤 스트레치(이진화 아님) — 획 보존.
 
     생략 조건 (divide 결과 유지 — 본문 획 유실/뭉개짐 방지):
+      - 잉크 분포 불명확 (_ink_black_point None)
       - 흰(>=250) 화소 비율 > AUTO_WHITE_SKIP(85%) — 이미 순백 수렴
       - hi - lo < AUTO_MIN_RANGE(8) — 스트레치할 동적 범위 부족
+      - 스트레치 적용 화소(lum>lo)의 255 포화 비율 > AUTO_SAT_MAX_RATIO(95%)
+        — 배경 자연 백색은 제외(적용 화소 기준)해야 이미 흰 면에서 잉크가
+        보존되는데 가드가 과도하게 작동해 스트레치 자체를 생략하지 않는다.
 
     색조 보존: 휘도비 gain = L_out / max(L_in, 1)을 RGB 채널에 곱한다.
 
     반환: (out_arr, stretch_info) — stretch_info 생략 시 (None, None).
     """
     hi = float(np.percentile(lum, AUTO_HI_PCT))
-    lo = float(np.percentile(lum, AUTO_LO_PCT))
+    lo = _ink_black_point(lum)
+    if lo is None:
+        return None, None
     if hi - lo < AUTO_MIN_RANGE:
         return None, None
-    if float((lum >= 250.0).mean()) > AUTO_WHITE_SKIP:
+    white_ratio = float((lum >= 250.0).mean())
+    if white_ratio > AUTO_WHITE_SKIP:
         return None, None
     t = np.clip((lum - lo) / (hi - lo), 0.0, 1.0)
     t_s = t * t * (3.0 - 2.0 * t)  # smoothstep soft knee (lo~hi)
-    lum_out = np.where(lum >= hi, 255.0, lo + t_s * (255.0 - lo))
+    lum_out = np.where(lum >= hi, 255.0,
+                       np.where(lum <= lo, lum, lo + t_s * (255.0 - lo)))
+    # 포화 가드: 스트레치가 실제로 적용된 화소(lum>lo) 중 255 포화 비율.
+    #   lum<=lo(잉크)는 보존되므로 포화 위험은 lo~hi 구간의 밝은 화에만 존재.
+    #   배경 자연 백색(lum>=hi)은 카운트 제외 — 이미 흰 면에서 가드 과도작동 방지.
+    applied = lum > lo
+    n_applied = int(applied.sum())
+    sat_applied = float((lum_out[applied] >= 255.0).mean()) if n_applied else 0.0
+    if n_applied > 0 and sat_applied > AUTO_SAT_MAX_RATIO:
+        return None, None
     gain = lum_out / np.maximum(lum, 1.0)
     out = np.clip(arr * gain[:, :, None], 0.0, 255.0)
     return out, {'lo': round(lo, 1), 'hi': round(hi, 1),
-                 'white_ratio': round(float((lum >= 250.0).mean()), 4)}
+                 'white_ratio': round(white_ratio, 4),
+                 'sat255_applied': round(sat_applied, 4),
+                 'applied_ratio': round(float(applied.mean()), 4)}
 
 
 # ---------------------------------------------------------------------------
@@ -194,13 +247,19 @@ def enhance_paper(img, mode='auto'):
     회색으로 남지 않게 함. strong 은 기존 _strong_whiten(p1~p99→0~255) 유지
     (auto 보다 약하지 않은 더 강한 백화).
 
+    P01-02-17-01: before/after 메트릭 정정 —
+      - before = 원본(divide 전) 휘도 백분위 + 원본 배경 조명맵 중앙값
+      - after  = 최종 결과 휘도 백분위 + 최종 결과 배경 중앙값(재계산)
+      (구현은 before=divide후, bg_med=전후 동일값이라 '전/후' 표가 아님)
+
     반환: (out_img, info)
       out_img : PIL.Image (off면 입력과 동일 객체)
       info    : {'mode', 'action', 'metrics'}
                 action: 'applied' | 'skip_color' | 'skip_uniform' | 'off'
                 metrics: 판정 지표 + (적용 시) 'before'/'after' 밝기 지표
-                  {'p50','p90','p95','p99','bg_med'} — bg_med는 배경 조명맵
-                  중앙값. skip이면 'after' 없음.
+                  {'p50','p90','p95','p99','bg_med'} — before.bg_med는 원본
+                  배경 조명맵 중앙값, after.bg_med는 최종 결과 배경 중앙값.
+                  skip이면 'after' 없음.
     """
     if mode not in ENHANCE_MODES:
         raise ValueError(f'enhance_paper mode 오류: {mode!r} (허용: {ENHANCE_MODES})')
@@ -222,14 +281,16 @@ def enhance_paper(img, mode='auto'):
     else:  # strong
         action = 'applied'
 
+    # P01-02-17-01: before = 원본(divide 전) 휘도 + 원본 배경 조명맵 중앙값
+    metrics['before'] = _lum_percentiles(gray)
+    metrics['before']['bg_med'] = metrics['bg_med']
+
     out = _divide_by_background(arr, bg)
     # divide 결과 클리프 — 255 초과 채널은 최종 출력에서도 clip되므로
     # 정보 손실 없음. 스트레치 휘도 지표를 실제 출력 휘도와 일치시켜
     # 채널 clip로 인한 배경 휘도 손실(p92 기준 미달)을 방지한다.
     out = np.clip(out, 0.0, 255.0)
     lum = _gray_of(out)
-    metrics['before'] = _lum_percentiles(lum)
-    metrics['before']['bg_med'] = metrics['bg_med']
     if mode == 'strong':
         out = _strong_whiten(out)
     else:  # auto: 순백화 레벨 스트레치 (생략 조건이면 divide 결과 유지)
@@ -238,8 +299,10 @@ def enhance_paper(img, mode='auto'):
             out = stretched
             metrics['stretch'] = sinfo
     lum2 = _gray_of(out)
+    # P01-02-17-01: after = 최종 결과 휘도 + 최종 결과 배경 중앙값(재계산)
     metrics['after'] = _lum_percentiles(lum2)
-    metrics['after']['bg_med'] = metrics['bg_med']
+    bg_after = _background_map(lum2, radius)
+    metrics['after']['bg_med'] = round(float(np.median(bg_after)), 1)
     out_img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode='RGB')
     return out_img, {'mode': mode, 'action': action, 'metrics': metrics}
 
