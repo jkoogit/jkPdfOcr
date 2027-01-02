@@ -19,6 +19,7 @@ updated: 2027-01-02
 | [270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | P02 세션 5단계 회고 — P02-01~04·QNAP 개통·13권 v3 완주·테디노트 10장 v3_color 실험·P01-02-11~13 보완 절 + Keep/Problem/Try | draft |
 | [270102_회고-P03-01_v3_color_RGB컬러보존_상단내용보호마스크.md](/docs/03.개발/06.회고/270102_회고-P03-01_v3_color_RGB컬러보존_상단내용보호마스크.md) | P03-01 회고 — v3_color(RGB 컬러 보존 orig·chroma 14~32)·상단 내용 보호 마스크·`--v3-gray` 레거시·단위테스트 7건 + Keep/Problem/Try | draft |
 | [270102_회고-P03-02_CI세션가드_log절대시각_BKL-OCR-001어댑터.md](/docs/03.개발/06.회고/270102_회고-P03-02_CI세션가드_log절대시각_BKL-OCR-001어댑터.md) | P03-02 회고 — #60 log() 절대 시각·OpenCode-Session CI 하드 제약·BKL-OCR-001 rebuild_batch 어댑터 + Keep/Problem/Try | draft |
+| [270102_회고-P03-03_자동목차_표지끝지교체_auto_toc_cover_replace.md](/docs/03.개발/06.회고/270102_회고-P03-03_자동목차_표지끝지교체_auto_toc_cover_replace.md) | P03-03 회고 — 자동 목차(auto_toc 3층·환각 가드·outline 주입)·표지·끝지 교체(cover_replace 알라딘 1순위·analysis/preview 계약·cover 크롭)·CLI `--auto-toc`/`--cover-mode`·단위 41건 + Keep/Problem/Try | draft |
 
 | 일자 | 세션 | 태스크 | 작업자 | 작업내용 | 생성에이전트 | 모델 | 참고문서 | 비고 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -29,3 +30,4 @@ updated: 2027-01-02
 | 2027-01-02 | P02 | P02-04 | OpenCode | P02 세션 5단계 회고 등록 (P02-01~04·13권 완주·v3_color 실험·P01-02-11~13 보완) | OpenCode | Qwen4-35B | [P02 회고](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | PR #61 |
 | 2027-01-02 | P03 | P03-01 | OpenCode | P03-01 v3_color 정식 병합 회고 등록 (RGB 컬러 보존·상단 내용 보호 마스크·--v3-gray 레거시) | OpenCode | Qwen4-35B | [P03-01 회고](/docs/03.개발/06.회고/270102_회고-P03-01_v3_color_RGB컬러보존_상단내용보호마스크.md) | PR #63 |
 | 2027-01-02 | P03 | P03-02 | OpenCode | P03-02 회고 등록 (#60 로그 절대 시각·OpenCode-Session CI 하드 제약·BKL-OCR-001 어댑터) | OpenCode | Qwen4-35B | [P03-02 회고](/docs/03.개발/06.회고/270102_회고-P03-02_CI세션가드_log절대시각_BKL-OCR-001어댑터.md) | PR #65 |
+| 2027-01-02 | P03 | P03-03 | OpenCode | P03-03 회고 등록 (자동 목차 auto_toc·표지끝지 교체 cover_replace 모듈·단위 41건) | OpenCode | Qwen4-35B | [P03-03 회고](/docs/03.개발/06.회고/270102_회고-P03-03_자동목차_표지끝지교체_auto_toc_cover_replace.md) | PR #__TASK_PR__ |

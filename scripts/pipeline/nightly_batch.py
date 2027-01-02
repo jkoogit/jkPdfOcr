@@ -34,6 +34,11 @@ from image_postprocess import (  # noqa: E402
     postprocess_page_image, compute_canvas_size, normalize_to_canvas,
     transform_bbox, ENHANCE_MODES, TRIM_MODES, NORMALIZE_SIZE_MODES,
 )
+from auto_toc import (  # noqa: E402
+    AUTO_TOC_MODES, build_toc as build_auto_toc, inject_pdf_toc,
+    load_pepper_texts,
+)
+from cover_replace import COVER_MODES, run_cover_stage  # noqa: E402
 
 sys.stdout.reconfigure(encoding='utf-8')
 
@@ -1225,9 +1230,56 @@ def move_original(kind, path, yymmdd, success):
     return dest
 
 
+def _run_cover_stage_safe(page_imgs, pepper_dir, book, cover_mode, mode):
+    """P03-03 표지·끝지 단계 — 실패해도 조립을 막지 않는다(옵션 기능)."""
+    if cover_mode == 'off':
+        return None
+    t0 = time.time()
+    try:
+        summary = run_cover_stage(page_imgs, load_pepper_texts(pepper_dir),
+                                  book, cover_mode, mode)
+    except Exception as e:  # noqa: BLE001 — 옵션 기능 실패는 격리
+        summary = {'mode': cover_mode, 'policy': None, 'applied': False,
+                   'error': str(e)}
+    log(f'  표지·끝지({cover_mode}): policy={summary.get("policy")} '
+        f'applied={summary.get("applied")} '
+        f'skipped={summary.get("skipped_reason")} ({time.time() - t0:.1f}초)')
+    return summary
+
+
+def _run_toc_stage_safe(out_pdf, pepper_dir, bbox_cache, auto_toc):
+    """P03-03 자동 목차 단계 — 조립된 PDF 에 outline 주입(임시→replace)."""
+    if auto_toc == 'off':
+        return None
+    t0 = time.time()
+    summary = {'source': 'none', 'entries': 0, 'injected': False}
+    try:
+        toc_res = build_auto_toc(page_texts=load_pepper_texts(pepper_dir),
+                                 bbox_cache=bbox_cache, pepper_dir=pepper_dir)
+        summary = {k: toc_res.get(k) for k in
+                   ('source', 'toc_pages', 'offset', 'support', 'recall',
+                    'stats', 'warnings')}
+        entries = toc_res.get('entries') or []
+        summary['entries'] = len(entries)
+        summary['injected'] = False
+        if entries:
+            tmp_pdf = out_pdf + '.toc.tmp'
+            inject_pdf_toc(out_pdf, entries, tmp_pdf)
+            os.replace(tmp_pdf, out_pdf)
+            summary['injected'] = True
+    except Exception as e:  # noqa: BLE001 — 목차 실패는 조립을 막지 않는다
+        summary['error'] = str(e)
+    log(f'  자동 목차({auto_toc}): source={summary.get("source")} '
+        f'entries={summary.get("entries")} offset={summary.get("offset")} '
+        f'recall={summary.get("recall")} injected={summary.get("injected")} '
+        f'({time.time() - t0:.1f}초)')
+    return summary
+
+
 def process_job(kind, path, yymmdd, dry_run=False,
                 enhance_mode='off', trim_mode='off', mode='service',
-                normalize_size='off', v3_color=True):
+                normalize_size='off', v3_color=True,
+                auto_toc='off', cover_mode='off'):
     """단일 잡 처리: 면 추출 → Phase 1(GPU) → Phase 2(CPU) → 검증 → 이동.
 
     안전장치: ALL PASS 시에만 req_done 이동 / 실패 시 req_fail 이동(원본 보존).
@@ -1241,6 +1293,10 @@ def process_job(kind, path, yymmdd, dry_run=False,
     재생성 경로: out_pdf 기존 존재 시 _old-YYMMDD.NO 백업 후 덮어쓰기.
     반환: 결과 dict.
     """
+    if auto_toc not in AUTO_TOC_MODES:
+        raise ValueError(f'auto_toc 오류: {auto_toc!r} (허용: {AUTO_TOC_MODES})')
+    if cover_mode not in COVER_MODES:
+        raise ValueError(f'cover_mode 오류: {cover_mode!r} (허용: {COVER_MODES})')
     book = book_name(kind, path)
     work_root = os.path.join(RES_OCR, yymmdd, book)
     pepper_dir = os.path.join(work_root, '_pepper_cache')
@@ -1291,6 +1347,10 @@ def process_job(kind, path, yymmdd, dry_run=False,
         cache, runaway = run_bbox_phase(page_imgs, white_pgs, pepper_dir,
                                         bbox_cache_path)
 
+        # P03-03: 표지·끝지 교체(옵션, 기본 off) — 임시 면 이미지에만 교체
+        cover_summary = _run_cover_stage_safe(page_imgs, pepper_dir, book,
+                                              cover_mode, mode)
+
         # 4) Phase 2-b (CPU): PDF 조립 (v2 역매핑 + 신규 정규화)
         # P01-02-16: 재생성 경로 — 기존 out_pdf가 있으면 _old-YYMMDD.NO 백업
         if os.path.isfile(out_pdf):
@@ -1312,6 +1372,9 @@ def process_job(kind, path, yymmdd, dry_run=False,
             'PDF 조립')
         log(f'조립 통계: {stats}')
 
+        # P03-03: 자동 목차(옵션, 기본 off) — outline 주입 후 검증
+        toc_summary = _run_toc_stage_safe(out_pdf, pepper_dir, cache, auto_toc)
+
         # 5) 검증 (안전장치 ①: ALL PASS 판정)
         checks, all_pass = verify_pdf(out_pdf, page_imgs, white_pgs,
                                       doc_id, build_ver, min_bytes)
@@ -1324,7 +1387,8 @@ def process_job(kind, path, yymmdd, dry_run=False,
                           {'book': book, 'kind': kind, 'doc_id': doc_id,
                            'pages': len(page_imgs), 'checks': checks,
                            'all_pass': all_pass, 'moved_to': dest,
-                           'stats': stats,
+                           'stats': stats, 'auto_toc': toc_summary,
+                           'cover': cover_summary,
                            'white_pgs': white_pgs, 'runaway_pgs': runaway})
         return {'book': book, 'kind': kind, 'all_pass': all_pass,
                 'checks': checks, 'moved_to': dest, 'pages': len(page_imgs)}
@@ -1552,7 +1616,8 @@ def _write_analysis_report(book_dir, report):
 
 
 def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
-                 mode='service', normalize_size='off', v3_color=True):
+                 mode='service', normalize_size='off', v3_color=True,
+                 auto_toc='off', cover_mode='off'):
     """기존 책 폴더 CPU 전용 재조립 (P01-02-16 프로토타입 · P01-02-17 v2).
 
     전제: book_dir 안에 _pepper_cache/ + _bbox_cache.json + verify.json +
@@ -1575,6 +1640,10 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
         raise ValueError(f'normalize_size 오류: {normalize_size!r}')
     if mode not in ('service', 'analysis'):
         raise ValueError(f'mode 오류: {mode!r}')
+    if auto_toc not in AUTO_TOC_MODES:
+        raise ValueError(f'auto_toc 오류: {auto_toc!r} (허용: {AUTO_TOC_MODES})')
+    if cover_mode not in COVER_MODES:
+        raise ValueError(f'cover_mode 오류: {cover_mode!r} (허용: {COVER_MODES})')
 
     book = os.path.basename(os.path.normpath(book_dir))
     verify_path = os.path.join(book_dir, 'verify.json')
@@ -1625,6 +1694,10 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
             if tr:
                 runaway.append(pg)
 
+        # P03-03: 표지·끝지 교체(옵션, 기본 off) — 임시 면 이미지에만 교체
+        cover_summary = _run_cover_stage_safe(page_imgs, pepper_dir, book,
+                                              cover_mode, mode)
+
         # 2) 기존 PDF 백업 (_old-YYMMDD.NO)
         size_before = os.path.getsize(out_pdf) if os.path.isfile(out_pdf) else 0
         backup = backup_with_old_version(out_pdf)
@@ -1642,6 +1715,9 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
                           v3_color=v3_color)
         t_build = time.time() - t0
         log(f'  재조립 완료: {t_build:.1f}초 ({t_build / n_pages:.3f}초/면)')
+
+        # P03-03: 자동 목차(옵션, 기본 off) — outline 주입 후 검증
+        toc_summary = _run_toc_stage_safe(out_pdf, pepper_dir, cache, auto_toc)
 
         # 4) 검증
         min_bytes = max(MIN_PDF_BYTES, RUN_MIN_BYTES_PER_PAGE * n_pages)
@@ -1725,6 +1801,8 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
                 },
                 'no_bbox_fallback': [pg for pg in
                                      (post_stats or {}).get('fallback_pgs', [])],
+                'auto_toc': toc_summary,
+                'cover': cover_summary,
                 'white_pgs': white_pgs,
                 'runaway_pgs': runaway,
                 'stats': stats,
@@ -1743,7 +1821,8 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
 
         return {'book': book, 'all_pass': all_pass, 'pages': n_pages,
                 'size_before': size_before, 'size_after': size_after,
-                'backup': backup, 'report': report, 'checks': checks}
+                'backup': backup, 'report': report, 'checks': checks,
+                'auto_toc': toc_summary, 'cover': cover_summary}
     finally:
         # 임시 추출 폴더는 성공·실패 무관 반드시 삭제 (zip 무변경)
         if os.path.isdir(extract_dir):
@@ -1752,7 +1831,8 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
 
 
 def run_batch(limit=None, dry_run=False, enhance_mode='off', trim_mode='off',
-              mode='service', normalize_size='off', v3_color=True):
+              mode='service', normalize_size='off', v3_color=True,
+              auto_toc='off', cover_mode='off'):
     """--run 엔트리: discover_jobs → 잡별 process_job → 요약.
 
     P01-02-16 후처리 옵션은 잡별 process_job으로 전달 (기본 off — 기존 동작).
@@ -1776,7 +1856,8 @@ def run_batch(limit=None, dry_run=False, enhance_mode='off', trim_mode='off',
             res = process_job(kind, path, yymmdd, dry_run=dry_run,
                               enhance_mode=enhance_mode, trim_mode=trim_mode,
                               mode=mode, normalize_size=normalize_size,
-                              v3_color=v3_color)
+                              v3_color=v3_color, auto_toc=auto_toc,
+                              cover_mode=cover_mode)
             results.append(res)
             if not dry_run and not res.get('all_pass'):
                 n_fail += 1
@@ -1929,6 +2010,38 @@ def _parse_postprocess_opts(args):
     return enhance_mode, trim_mode, mode, normalize_size, v3_color, None
 
 
+def _parse_toc_cover_opts(args):
+    """P03-03 자동 목차·표지 교체 CLI 옵션 파싱 (수동 argv).
+
+    --auto-toc [off|auto]          (기본 off — 값 생략 시 auto)
+    --cover-mode off|auto|preview  (기본 off — 비율 채우기 fit=cover 고정)
+
+    반환: (auto_toc, cover_mode, err) — err가 None이면 성공.
+    """
+    auto_toc = 'off'
+    cover_mode = 'off'
+    if '--auto-toc' in args:
+        i = args.index('--auto-toc')
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if nxt is None or nxt.startswith('-'):
+            auto_toc = 'auto'
+        elif nxt in AUTO_TOC_MODES:
+            auto_toc = nxt
+        else:
+            return None, None, (
+                f'--auto-toc 값 오류: {nxt!r} (허용: {AUTO_TOC_MODES})')
+    if '--cover-mode' in args:
+        i = args.index('--cover-mode')
+        try:
+            cover_mode = args[i + 1]
+        except IndexError:
+            return None, None, '--cover-mode 뒤 값 필요 (off|auto|preview)'
+        if cover_mode not in COVER_MODES:
+            return None, None, (
+                f'--cover-mode 값 오류: {cover_mode!r} (허용: {COVER_MODES})')
+    return auto_toc, cover_mode, None
+
+
 def main():
     args = sys.argv[1:]
     if '--smoke' in args:
@@ -1972,10 +2085,15 @@ def main():
         if err:
             log(f'ERROR: {err}')
             sys.exit(1)
+        auto_toc, cover_mode, err = _parse_toc_cover_opts(args)
+        if err:
+            log(f'ERROR: {err}')
+            sys.exit(1)
         sys.exit(run_batch(limit=limit, dry_run=dry_run,
                            enhance_mode=enhance_mode, trim_mode=trim_mode,
                            mode=mode, normalize_size=normalize_size,
-                           v3_color=v3_color))
+                           v3_color=v3_color, auto_toc=auto_toc,
+                           cover_mode=cover_mode))
     elif '--rebuild' in args:
         ri = args.index('--rebuild')
         try:
@@ -1988,11 +2106,16 @@ def main():
         if err:
             log(f'ERROR: {err}')
             sys.exit(1)
+        auto_toc, cover_mode, err = _parse_toc_cover_opts(args)
+        if err:
+            log(f'ERROR: {err}')
+            sys.exit(1)
         try:
             res = rebuild_book(book_dir, enhance_mode=enhance_mode,
                                trim_mode=trim_mode, mode=mode,
                                normalize_size=normalize_size,
-                               v3_color=v3_color)
+                               v3_color=v3_color, auto_toc=auto_toc,
+                               cover_mode=cover_mode)
         except Exception as e:  # noqa: BLE001
             log(f'재조립 실패: {e}')
             sys.exit(2)
@@ -2014,6 +2137,8 @@ def main():
         log('               --normalize-size off|max         (크기 표준화)')
         log('               --v3-gray                        (v3_clean 순수 흑백 레거시 — 기본 v3_color)')
         log('               --mode service|analysis          (analysis: 보고서)')
+        log('               --auto-toc [off|auto]            (P03-03 자동 목차 북마크 — 기본 off)')
+        log('               --cover-mode off|auto|preview    (P03-03 표지·끝지 교체 — 기본 off)')
         sys.exit(0)
 
 
