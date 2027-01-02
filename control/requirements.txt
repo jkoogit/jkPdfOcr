@@ -1,0 +1,7 @@
+# jkPdfOcr control 스텁 최소 의존성
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.32,<1.0
+pydantic-settings>=2.6,<3.0
+
+# 실제 control 구현 시 추가 예정 (스텁은 DB에 연결하지 않음):
+# psycopg[binary]>=3.2,<4.0
