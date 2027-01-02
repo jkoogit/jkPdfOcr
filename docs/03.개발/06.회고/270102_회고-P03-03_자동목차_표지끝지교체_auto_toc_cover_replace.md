@@ -41,7 +41,7 @@ updated: 2027-01-02
 | `python -m unittest discover -s scripts/pipeline -p "test_*.py"` | **Ran 166 tests — OK** (125 → 166, 신규 41건: `test_auto_toc.py` 23 + `test_cover_replace.py` 18) |
 | `python -m unittest discover -s scripts -p "test_*.py"` | **Ran 89 tests — OK** (변경 없음) |
 | `python scripts/check_harness.py` | **오류 0건** · CJK 0건 |
-| PR · 승급 | 태스크 PR #__TASK_PR__ (`base: dev`, 본문 `Refs #41` + `OpenCode-Session: ses_...`) → 승급 PR(`base: stg ← dev`, `--delete-branch` 금지) → `compare/stg...dev ahead_by: 0` |
+| PR · 승급 | 태스크 PR #69 (`base: dev`, 본문 `Refs #41` + `OpenCode-Session: ses_...`) → 승급 PR(`base: stg ← dev`, `--delete-branch` 금지) → `compare/stg...dev ahead_by: 0` |
 | 이슈 #41 | **OPEN 유지** + P03-03 진행 코멘트 등록(실제 도서 실전 검증 후 종료) |
 | 안전 | 실제 도서 재조립 **미실행** · 외부 유료 API 호출 0(`ALADIN_TTB_KEY` 미설정 skip) · 원본 zip·기존 PDF·`_old-*` 백업 무변경 |
 
@@ -65,4 +65,4 @@ updated: 2027-01-02
 
 | 일자 | 세션 | 태스크 | 작업자 | 작업내용 | 생성에이전트 | 모델 | 참고문서 | 비고 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2027-01-02 | P03 | P03-03 | OpenCode | 이슈 #41 4·5번 — `auto_toc.py`(3층 목차·오류 링크 컷·환각 가드·outline 주입) · `cover_replace.py`(알라딘 1순위·끝지 교보 우선·analysis/preview 계약·cover 크롭) · `nightly_batch.py` CLI `--auto-toc`/`--cover-mode` + 테스트 41건 + 문서 마감 | OpenCode | Qwen4-35B | [백로그 현행화](/docs/03.개발/07.백로그/270102_백로그_현행화.md) | PR #__TASK_PR__ |
+| 2027-01-02 | P03 | P03-03 | OpenCode | 이슈 #41 4·5번 — `auto_toc.py`(3층 목차·오류 링크 컷·환각 가드·outline 주입) · `cover_replace.py`(알라딘 1순위·끝지 교보 우선·analysis/preview 계약·cover 크롭) · `nightly_batch.py` CLI `--auto-toc`/`--cover-mode` + 테스트 41건 + 문서 마감 | OpenCode | Qwen4-35B | [백로그 현행화](/docs/03.개발/07.백로그/270102_백로그_현행화.md) | PR #69 |

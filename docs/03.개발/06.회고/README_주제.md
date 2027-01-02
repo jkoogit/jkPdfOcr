@@ -30,4 +30,4 @@ updated: 2027-01-02
 | 2027-01-02 | P02 | P02-04 | OpenCode | P02 세션 5단계 회고 등록 (P02-01~04·13권 완주·v3_color 실험·P01-02-11~13 보완) | OpenCode | Qwen4-35B | [P02 회고](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | PR #61 |
 | 2027-01-02 | P03 | P03-01 | OpenCode | P03-01 v3_color 정식 병합 회고 등록 (RGB 컬러 보존·상단 내용 보호 마스크·--v3-gray 레거시) | OpenCode | Qwen4-35B | [P03-01 회고](/docs/03.개발/06.회고/270102_회고-P03-01_v3_color_RGB컬러보존_상단내용보호마스크.md) | PR #63 |
 | 2027-01-02 | P03 | P03-02 | OpenCode | P03-02 회고 등록 (#60 로그 절대 시각·OpenCode-Session CI 하드 제약·BKL-OCR-001 어댑터) | OpenCode | Qwen4-35B | [P03-02 회고](/docs/03.개발/06.회고/270102_회고-P03-02_CI세션가드_log절대시각_BKL-OCR-001어댑터.md) | PR #65 |
-| 2027-01-02 | P03 | P03-03 | OpenCode | P03-03 회고 등록 (자동 목차 auto_toc·표지끝지 교체 cover_replace 모듈·단위 41건) | OpenCode | Qwen4-35B | [P03-03 회고](/docs/03.개발/06.회고/270102_회고-P03-03_자동목차_표지끝지교체_auto_toc_cover_replace.md) | PR #__TASK_PR__ |
+| 2027-01-02 | P03 | P03-03 | OpenCode | P03-03 회고 등록 (자동 목차 auto_toc·표지끝지 교체 cover_replace 모듈·단위 41건) | OpenCode | Qwen4-35B | [P03-03 회고](/docs/03.개발/06.회고/270102_회고-P03-03_자동목차_표지끝지교체_auto_toc_cover_replace.md) | PR #69 |
