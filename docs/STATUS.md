@@ -25,7 +25,12 @@ updated: 2027-01-02
 - **P01-02-19 하네스 마감 1차 완료 (2027-01-02)** — 구현 집중 단계(P01-02-14~18-01)의 관리 마감. ① **#42 추가 코멘트 2건**: 엔진↔관리서비스 통신 원칙("DB 직접 접속 금지 · API 전용" — control API 4종 초안·장애 시 로컬 JSON 보존 후 idempotent 재전송) + `main` 배포 정책 조정(`stg` 검증 통과 시 `main` 자동 반영 허용·수동 `main` 정책 예외·`default_branch=dev`는 추후 확정). ② **잔여 `task/*` 6개 안전 대조**: `ahead_by: 0` 5개 삭제(`18-v3-clean`·`18-01-typo`·`06-frengine-verify`·`11-check-cjk`·`12-cjk-unified-rule`) · `ahead_by: 2` 1개(`08-accuracy-boost`, 닫힌 PR #19 중복 보고서) 보존. ③ **문서 세트**: 사안별 회고(P01-02-14~18-01, 이슈·오류케이스·논의 주제·협의과정·확정결과 + Keep/Problem/Try) · 아키텍처 설계 결정 15건 · 백로그 현행화(#1·#37·#41·#42 + `BKL-OCR-001`~`006` + 로컬 스크립트 별도 어댑터 원칙) · `#세션프롬프트` 인수인계. ④ **PR #52 → `dev` 머지 → PR #53 `dev→stg` 승급** · `check_harness` 오류 0건·CJK 0건·CI pass·`compare/stg...dev ahead_by: 0`. **13권 배치(`PID 14096`)·JKWS 로컬 저장소 무접촉.**
 - **P02-01 control/ 골격 완료 (2027-01-02)** — 이슈 #42: jkub 관제탑 경량 FastAPI 스텁 신설. control/ 7파일(Dockerfile python:3.12-slim·non-root uid 10001·HEALTHCHECK·uvicorn app_stub:app, .dockerignore .env·*.md·__pycache__ 제외, requirements.txt fastapi·uvicorn[standard]·pydantic-settings, app_stub.py — GET /health 200·GET / 안내·/worker/claim·/heartbeat·/pages·/complete 4종 X-API-Key/Bearer secrets.compare_digest 검사: 미입력 401·불일치 403·미설정/CHANGE_ME 503·통과 501, init-ocr-ops.sql — ocr_ops 스키마 books·sources·pages·ocr_batches(mode service/analysis/test)·audit_logs·updated_at 트리거, test_control_stub.py, README.md). 환경별 docker-compose.yml은 _docker\jkpdfocr.{dev,stg,prd}\에서 관리하고 .env는 Git 제외. py_compile OK·control 단위테스트 OK·scripts 75/75·check_harness 오류 0건·CJK 0건·CI pass·PR #54 → dev 머지 → PR 승급(dev→stg, compare/stg...dev ahead_by: 0).
 - **P02-03 공통 OCR 비동기 연동·장애복구 설계 문서 (2027-01-02)** — 이슈 #42: 2027-01-02 확정·실측 완료한 ① QNAP 실물 개통 현황(`DataVol1` 스토리지 풀 1 스냅샷 12개 활성, `svc_ocr`·`svc_files`·`worker_ocr`·`worker_file`, `jkub` `/mnt/nas/svc_ocr` ↔ `JKWS` `Z:\svc_ocr` 왕복 `ok`) ② NAS 단절 지연 처리 4원칙 ③ 공통 5단계 상태·UX 계약 ④ 예약 우선 6단계·5구간 자동 복구·Outbox·Reconciler ⑤ `_docker` 환경 파일·`BKL-OCR-005` 2단계·`007`·`008` 연계를 [비동기 연동·장애복구 설계](/docs/02.설계/02.아키텍처/270102_공통_OCR_비동기_연동_및_장애복구_설계.md)로 신설. 문서 4파일만 변경(코드 0건)·`check_harness` 오류 0건·CJK 0건·scripts 75/75 PASS·CI pass·PR #58 → dev 머지 → PR 승급(dev→stg, `compare/stg...dev ahead_by: 0`).
-- **다음 태스크**: 13권 v3 CPU 재조립(`PID 14096`) 완료 확인 → `BKL-OCR-001` 로컬 전용 스크립트 별도 어댑터 취합 → `BKL-OCR-005` #42 공통 OCR 엔진 호스트 2단계(control 실제 앱·`ocr_ops` 연동) → `BKL-OCR-003` #41 잔여(표지·끝지·자동 목차) / `BKL-OCR-004` #37 로모 GPU 양보 → `BKL-OCR-002` `default_branch=dev` 검토.
+- **P02-02 백로그 2차 현행화 완료 (2027-01-02)** — 이슈 #42: `P02-01` `control/` 골격 완료(`PR #54`·`#55`, 단위 `13/13` + `75/75` PASS)를 `BKL-OCR-005` 1단계 완료로 반영하고, `#42` 4각 편대 확정 코멘트(`issuecomment-8300937615`)를 근거로 후속 항목 `BKL-OCR-007`(Docker 이미지 CI `ghcr.io`)·`BKL-OCR-008`(QNAP `ocr_pool` 양쪽 마운트)·`BKL-OCR-009`(2차 디스크 백업)·`BKL-OCR-010`(저장소·이미지 이름 개명 검토) 신설. 환경 파일(`_docker`) 참고 메모 추가. 문서 2파일만 변경(코드 0건) · PR #56 → `dev` 머지 → PR #57 `dev→stg` 승급(`compare/stg...dev ahead_by: 0`).
+- **13권 v3 CPU 일괄 재조립 완주 (2027-01-02)** — `PID 14096` 12:03:09 기동 → **18:55:09 정상 종료**, 통합 로그 `=== 전체 완료: 성공 13/13, 실패 0, 총 소요 24719.4s (6.87h) ===`, `.err` 0B. **13/13 `all_pass=True`·실패 0**, 총 **5,776면**, **6h 52m**(24,719.4초), 평균 **4.28초/면**, 용량 **7,388.15→4,683.26MB(-36.6%)**, 게이트 **`v3_clean` 5,467 / `skip_uniform` 105 / `skip_dark_or_photo` 174 / `skip_color` 30**, white 8면(만배클아 1·오브젝트디자인 7, 전부 `white_chars 0`자) 확인, runaway 0, 권별 자동 백업 `_old-270102.01.pdf` 생성. 테디노트 548면은 줄 매핑률 70.5%·`no_bbox_fallback` 1면, 패턴 482면은 매핑률 85.1%·`no_bbox_fallback` 7면으로 후속 검수 여지.
+- **테디노트 10장 `v3_color` 실험 완료 (2027-01-02)** — 읽기 전용 샘플 10장(`smp_test\270102_002_테디노트RAG_RGB컬러보존10장\`)에서 **RGB 원본 보존 평탄화(`v3_color`)** + **상단 내용 보호 마스크** 비교: `v3_clean` 7면 vivid 컬러 보존율 **0%→100%**, 처리 **+1.0초/면(+24%)**(v3_clean 4.26→5.27초/면), `skip` 3면(411·332·542) 원본과 바이트 동일. 상단 보호 마스크가 `top_trim` 28면 중 **18면**의 실제 절단 구출 — **541면 `찾아보기` 제목·빨간 원**(385→180px), **90·242면 CHAPTER 배지**(226→194·251→200px), **15면 챕터 맵 상단 테두리**(780→756px) 등. **148면 "쪽번호 `145` 절단"은 원본에도 상단 헤더가 없어 오해로 정정**. `v3_color`는 실험 폴더에만 있고 **저장소 미병합** → 다음 세션에서 정식 병합·결정 3문항(기본값/`--v3-gray`·chroma 임계 `14/32` vs `10/24`·13권 소급 재조립 범위) 필요.
+- **P02-04 P02 마감·세션정리 완료 (2027-01-02)** — 로모 OpenCode 신규 정식 하네스 세션(`[P02-04]`)에서 `task/P02-04-session-close-JKWS` 브랜치로 문서 5종만 정리: `docs/STATUS.md`(`P02-02`·`P02-03`·`P01-02-14` 보완·13권 완주·테디노트 실험·`#60`) · `270102_백로그_현행화.md` 3차(열린 이슈 5건·`v3_color` 후속 `BKL-OCR-011`) · P02 회고(`P01-02-11~13` 보완 절·Keep/Problem/Try) · `#세션프롬프트` 인수인계 · `README_주제` 색인 3곳. 사전 정리: 빈 고아 세션 `placeholder` 삭제, JKWS 로컬 저장소 동기화(`dev 6e66c15`·`stg 143c390`)·잔여 로컬 브랜치 `task/P01-02-18-v3-clean-JKWS` 삭제. 코드 변경 0건 · `check_harness` 오류 0건·`unittest discover -s scripts` PASS·CJK 0건 · PR #__TASK_PR__ → `dev` 머지 → PR 승급(`dev→stg`, `compare/stg...dev ahead_by: 0`).
+- **다음 태스크**: ① `v3_color` 정식 병합(로모 세션 — 기본값/`--v3-gray`·chroma 임계 `14/32` vs `10/24`·13권 소급 재조립 범위 결정 반영) → ② `BKL-OCR-001` 로컬 전용 스크립트 별도 어댑터 취합 → ③ `BKL-OCR-005` #42 공통 OCR 엔진 호스트 2단계(control 실제 앱·`ocr_ops` 연동) → ④ `#60` `log()` 절대 시각 병기.
+
 
 ## 2. 활성 태스크
 
@@ -50,7 +55,9 @@ updated: 2027-01-02
 | P01-02-18 v3 클린 스캔 정식 병합·607면 재조립 | #41 | `task/P01-02-18-v3-clean-JKWS` | **완료** (PR #48) | 선행: 10장 v3 비교 실험·P01-02-17-01 / 후속: 표지·끝지 교체·자동 목차·배치 적용 | 3중 게이트+v3 클린 스캔 정식 병합 + 단위테스트 64건 + 607면 재조립 all_pass + 게이트 보고서 | 보스 |
 | P01-02-19 하네스 마감 1차(문서·이슈·브랜치 정리) | #42 | `task/P01-02-19-harness-close-JKWS` | **완료** (PR #52) | 선행: P01-02-18-01 / 후속: 13권 완료 확인·`BKL-OCR-001` | #42 코멘트 보강 + `task/*` 6개 대조(5 삭제·1 보존) + 사안별 회고·아키텍처 결정·백로그·`#세션프롬프트` + `dev→stg` 승급 | 보스 |
 | P02-01 control/ 골격 (경량 FastAPI 스텁) | #42 | task/P02-01-control-skeleton-JKWS | **완료** (PR #54) | 선행: P01-02-19 / 후속: BKL-OCR-005 control 실제 구현 | control/ 7파일 + 인증 4상태(401/403/503/501) + 단위테스트 + 하네스 0건 + dev→stg 승급 | OpenCode |
+| P02-02 백로그 2차 현행화(4각 편대 후속) | #42 | task/P02-02-backlog-4pillar | **완료** (PR #56) | 선행: P02-01 / 후속: BKL-OCR-005 2단계 | 4각 편대 후속 BKL-OCR-007~010 신설·환경 파일 참고 메모·#42 이슈 현황 갱신 | Pickle |
 | P02-03 공통 OCR 비동기 연동·장애복구 설계 문서 | #42 | task/P02-03-async-ocr-recovery-doc | **완료** (PR #58) | 선행: P02-01·P02-02 / 후속: BKL-OCR-005 2단계 | QNAP 실물 개통·NAS 단절 4원칙·5단계 상태·원자적 6단계·Outbox·Reconciler 문서 + README·STATUS 갱신 + 하네스 0건·CJK 0건 | Pickle |
+| P02-04 P02 마감·세션정리(문서 5종) | - | task/P02-04-session-close-JKWS | **완료** (PR #__TASK_PR__) | 선행: P02-01~03·13권 완주·테디노트 실험 / 후속: v3_color 정식 병합 | STATUS·백로그 3차·P02 회고(P01-02-11~13 보완)·#세션프롬프트·색인 + 하네스 0건·CJK 0건 | OpenCode |
 
 ## 3. 완료된 태스크
 
@@ -78,6 +85,11 @@ updated: 2027-01-02
 | P01-02-18 v3 클린 스캔 정식 병합 | 3중 자동 게이트(`skip_uniform`/`skip_dark_or_photo`/`skip_color(vivid_ratio)`/`v3_clean`) + 책상 마스킹(120px 해제·`bbox+20px` 보호) + 중립 그레이·큰 커널 평탄화·Otsu 잉크 스트레치·샤프닝 + 게이트 보고서(`gate`) + 회귀 테스트 14건 + 607면 CPU 재조립 | **단위 64/64·기존 포함 111/111(scripts 75/75)·하네스 0건·10면 사전 대조 10/10·607면 all_pass·329.29→313.41MB·1.942초/면·v3_clean 596/dark 10/color 1/uniform 0·bg_med 199→245** | [PR #48](https://github.com/jkoogit/jkPdfOcr/pull/48) |
 | P01-02-19 하네스 마감 1차 | #42 코멘트 2건(엔진↔관리 API 통신 원칙·`main` 배포 정책) + 잔여 `task/*` 6개 안전 대조(5 삭제·1 보존) + 사안별 회고(P01-02-14~18-01)·아키텍처 설계 결정·백로그 현행화·`#세션프롬프트` + `docs/STATUS.md` 갱신 | **check_harness 오류 0건·CJK 0건·CI pass·`compare/stg...dev ahead_by: 0`** | [PR #52](https://github.com/jkoogit/jkPdfOcr/pull/52) |
 | P02-01 control/ 골격 | jkub 관제탑 경량 FastAPI 스텁 control/ 7파일 + ocr_ops 스키마 SQL + 단위테스트 | **py_compile OK·단위 OK·scripts 75/75·하네스 0건·CJK 0건·CI pass** | [PR #54](https://github.com/jkoogit/jkPdfOcr/pull/54) |
+| P01-02-14 req_image 배치 실행(2차·3차) | 2차 배치(`--limit 14`, PID 28012)·3차 배치(13건, PID 8504) 실행 + `EFFECTIVE_JAVA_3E` CPU 캐시 복구(525/525·616.34MB·all_pass) + 버그 #35·#36·#38 발견·이슈 등록 | **2차·3차 배치 기동·버그 3건 이슈화** (수정은 P01-02-15 PR #39·#40) | 세션 `ses_d33a7e898ffeqG3B9K7w7JOgBy` |
+| P02-02 백로그 2차 현행화 | P02-01 완료 → BKL-OCR-005 1단계 완료 반영 + 4각 편대 후속 BKL-OCR-007~010 신설 + 환경 파일 참고 메모 | **문서 2파일·코드 0건·PR #56·PR #57 승급·ahead_by 0** | [PR #56](https://github.com/jkoogit/jkPdfOcr/pull/56) |
+| P02-03 공통 OCR 비동기 연동·장애복구 설계 문서 | QNAP 실물 개통(`DataVol1`·`svc_ocr`·`svc_files`·`worker_ocr`·`worker_file`·양방향 마운트)·NAS 단절 4원칙·5단계 상태 계약·예약 우선 6단계·Outbox·Reconciler | **문서 4파일·코드 0건·PR #58·PR #59 승급·ahead_by 0** | [PR #58](https://github.com/jkoogit/jkPdfOcr/pull/58) |
+| P02-04 P02 마감·세션정리 | STATUS·백로그 3차·P02 회고(P01-02-11~13 보완)·#세션프롬프트·README_주제 색인 3곳 | **문서만(코드 0건)·check_harness 0건·CJK 0건·scripts 테스트 PASS·PR #__TASK_PR__·승급 ahead_by 0** | [PR #__TASK_PR__](https://github.com/jkoogit/jkPdfOcr/pull/__TASK_PR__) |
+
 
 ## 4. 확정된 다음 작업 대상 (세분화 계획 — 보스 지시: 대형 작업 분할)
 
@@ -92,12 +104,13 @@ updated: 2027-01-02
 - **P01-03-01** PRD: 9대 기능 → 요건 매핑 / **P01-03-02** 출판 용어 → 코드 마스터
 - **P01-04-01** 아키텍처 (파이프라인·폴더 라이프사이클·**처리량 전략**) / **P01-04-02** 데이터 모델 DDL(8테이블) / **P01-04-03** API 계약 (엔진 어댑터·로모·내부)
 
-## 5. 기준 이슈
+## 5. 기준 이슈 (열린 이슈 5건)
 
 - [#1 [0001-PLAN] jkPdfOcr 킥오프 — PDF OCR 파이프라인 기획·설계·분석](https://github.com/jkoogit/jkPdfOcr/issues/1) (OPEN)
 - [#37 [기획] 로모 우선 GPU 자동 양보](https://github.com/jkoogit/jkPdfOcr/issues/37) (OPEN)
 - [#41 [기획] 후처리 보정 옵션 5종](https://github.com/jkoogit/jkPdfOcr/issues/41) (OPEN)
 - [#42 [기획] 공통 OCR 엔진 호스트 — 비동기 공정 큐·캐시·장애 폴백·분석 관리 DB/API](https://github.com/jkoogit/jkPdfOcr/issues/42) (OPEN)
+- [#60 [개선] nightly_batch.py log()에 절대 시각(YYYY-MM-DD HH:MM:SS.sss) 병기](https://github.com/jkoogit/jkPdfOcr/issues/60) (OPEN)
 
 ## 6. 확정 결정 요약
 
@@ -148,3 +161,7 @@ updated: 2027-01-02
 | 2027-01-02 | P01 | P01-02-19 | Pickle | 하네스 마감 1차: #42 코멘트 보강(통신 원칙·main 배포 정책) + task/* 6개 대조(5 삭제·1 보존) + 사안별 회고·아키텍처 결정·백로그 현행화·#세션프롬프트 + dev→stg 승급 | Pickle | - | [회고](/docs/03.개발/06.회고/270102_회고-P01_세션4단계_사안별_오류케이스와_확정결과.md) | [PR #52](https://github.com/jkoogit/jkPdfOcr/pull/52) |
 | 2027-01-02 | P02 | P02-01 | OpenCode | control/ 골격(관제탑 경량 FastAPI 스텁): Dockerfile·.dockerignore·requirements·app_stub(health 200·worker 4종 401/403/503/501)·init-ocr-ops.sql(ocr_ops 5테이블·mode 3트랙·updated_at 트리거)·test_control_stub.py·README + docs/STATUS.md 갱신 | OpenCode | Qwen4-35B | [PR #54](https://github.com/jkoogit/jkPdfOcr/pull/54) | 태스크정리 |
 | 2027-01-02 | P02 | P02-03 | Pickle | 공통 OCR 비동기 연동·장애복구 설계 문서 신설 — QNAP 실물 개통 현황·NAS 단절 4원칙·공통 5단계 상태/UX 계약·예약 우선 6단계·5구간 자동 복구·Outbox·Reconciler·환경 파일/다음 단계 연계 | Pickle | - | [비동기 연동·장애복구 설계](/docs/02.설계/02.아키텍처/270102_공통_OCR_비동기_연동_및_장애복구_설계.md) | [PR #58](https://github.com/jkoogit/jkPdfOcr/pull/58) |
+| 2027-01-02 | P02 | P02-02 | Pickle | 백로그 2차 현행화: P02-01 완료 반영 + 4각 편대 후속 BKL-OCR-007~010 신설 + 환경 파일 참고 메모 | Pickle | - | [백로그 현행화](/docs/03.개발/07.백로그/270102_백로그_현행화.md) | [PR #56](https://github.com/jkoogit/jkPdfOcr/pull/56) |
+| 2027-01-02 | P02 | 13권 v3 완주 | Pickle | 13권 v3 CPU 일괄 재조립 완주 확인 — 18:55:09 정상 종료·13/13 all_pass=True·실패 0·5,776면·6h 52m·평균 4.28초/면·4,683.26MB(-36.6%)·게이트 v3_clean 5,467/skip_uniform 105/skip_dark_or_photo 174/skip_color 30·white 8면 0자·runaway 0 | Pickle | - | [P02 회고](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | 최종 완료 점검 |
+| 2027-01-02 | P02 | 테디노트 실험 | Pickle | 테디노트 10장 v3_color(RGB 컬러 보존 + 상단 내용 보호 마스크) 읽기 전용 실험 — vivid 컬러 0%→100%·+1.0초/면·실제 절단 18면 구출·148면 쪽번호 절단 오해 정정·저장소 미병합 | Pickle | - | [P02 회고](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | 읽기 전용 실험 |
+| 2027-01-02 | P02 | P02-04 | OpenCode | P02 마감·세션정리: STATUS 갱신(P02-02·P02-03·P01-02-14 보완·13권 완주·테디노트 실험·#60) + 백로그 3차 현행화 + P02 회고(P01-02-11~13 보완) + #세션프롬프트 + README_주제 색인 3곳 · 빈 placeholder 삭제·JKWS 동기화 | OpenCode | Qwen4-35B | [P02 회고](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | PR #__TASK_PR__ |
