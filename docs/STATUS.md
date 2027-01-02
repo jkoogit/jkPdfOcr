@@ -30,7 +30,8 @@ updated: 2027-01-02
 - **테디노트 10장 `v3_color` 실험 완료 (2027-01-02)** — 읽기 전용 샘플 10장(`smp_test\270102_002_테디노트RAG_RGB컬러보존10장\`)에서 **RGB 원본 보존 평탄화(`v3_color`)** + **상단 내용 보호 마스크** 비교: `v3_clean` 7면 vivid 컬러 보존율 **0%→100%**, 처리 **+1.0초/면(+24%)**(v3_clean 4.26→5.27초/면), `skip` 3면(411·332·542) 원본과 바이트 동일. 상단 보호 마스크가 `top_trim` 28면 중 **18면**의 실제 절단 구출 — **541면 `찾아보기` 제목·빨간 원**(385→180px), **90·242면 CHAPTER 배지**(226→194·251→200px), **15면 챕터 맵 상단 테두리**(780→756px) 등. **148면 "쪽번호 `145` 절단"은 원본에도 상단 헤더가 없어 오해로 정정**. `v3_color`는 실험 폴더에만 있고 **저장소 미병합** → 다음 세션에서 정식 병합·결정 3문항(기본값/`--v3-gray`·chroma 임계 `14/32` vs `10/24`·13권 소급 재조립 범위) 필요.
 - **P02-04 P02 마감·세션정리 완료 (2027-01-02)** — 로모 OpenCode 신규 정식 하네스 세션(`[P02-04]`)에서 `task/P02-04-session-close-JKWS` 브랜치로 문서 5종만 정리: `docs/STATUS.md`(`P02-02`·`P02-03`·`P01-02-14` 보완·13권 완주·테디노트 실험·`#60`) · `270102_백로그_현행화.md` 3차(열린 이슈 5건·`v3_color` 후속 `BKL-OCR-011`) · P02 회고(`P01-02-11~13` 보완 절·Keep/Problem/Try) · `#세션프롬프트` 인수인계 · `README_주제` 색인 3곳. 사전 정리: 빈 고아 세션 `placeholder` 삭제, JKWS 로컬 저장소 동기화(`dev 6e66c15`·`stg 143c390`)·잔여 로컬 브랜치 `task/P01-02-18-v3-clean-JKWS` 삭제. 코드 변경 0건 · `check_harness` 오류 0건·`unittest discover -s scripts` PASS·CJK 0건 · PR #61 → `dev` 머지 → PR 승급(`dev→stg`, `compare/stg...dev ahead_by: 0`).
 - **P03-01 v3_color 정식 병합 완료 (2027-01-02)** — 로모 OpenCode 신규 정식 하네스 세션(`[P03-01]`)에서 `task/P03-01-v3-color-top-protect-JKWS` 브랜치로 **BKL-OCR-011** 구현: ① `v3_color` **기본 ON** — v3 그레이스케일 base 위에 원본 채도 `chroma 14~32` 구간 smoothstep alpha로 컬러 전경만 원본 RGB(`orig`) 복원(배경·검은 글자는 그레이스케일 유지) ② **상단 내용 보호 마스크** — v3 책상 마스킹 `top` 계산 시 bbox 위 강한 잉크(`lum<90`)·컬러(`chroma>=45`) 띠 첫 행 `content_top`을 찾아 `mask_px = min(v3_mask, content_top-8)`(행당 `>=8px`) ③ 기존 3중 게이트(`skip_uniform`/`skip_dark_or_photo`/`skip_color`)·action 이름·보고서 통계 유지, 스킵 면 원본 바이트 보존 ④ `--v3-gray` CLI/옵션(`v3_color=False`)은 **P01-02-18 v3 순수 흑백 레거시**(컬러 보존·상단 보호 없음) ⑤ `nightly_batch.py`에 `--v3-gray` 추가·`v3_color` 인자 전파(`run_batch`·`process_job`·`rebuild_book`·`build_pdf`·`_postprocess_page`)·`GATE_THRESHOLDS` ④ 문구 갱신 ⑥ 테스트 **111→118건**(신규 7건: `TestV3ColorAndTopProtect` 6건 — 컬러 화소 보존·`--v3-gray` 호환·상단 보호 제목/배지/불변·`skip_*` 원본 보존 — + `--v3-gray` 파싱 1건; 기존 5건은 `v3_color=False` 레거시 경로로 보존) ⑦ `pipeline` **118/118 OK**·`scripts` **75/75 OK**·`check_harness` 오류 0건·CJK 0건·PR #63 → `dev` 머지 → 승급 PR(`dev→stg`, `compare/stg...dev ahead_by: 0`). **13권/테디노트 소급 재조립은 이번 세션에서 실행하지 않음**(원본 zip·기존 PDF·`_old-*` 백업 무변경).
-- **다음 태스크**: ① `BKL-OCR-001` 로컬 전용 스크립트 별도 어댑터 취합 → ② `BKL-OCR-005` 2단계(#42 공통 OCR 엔진 호스트 — control 실제 앱·`ocr_ops` 연동) → ③ `#60` `log()` 절대 시각 병기 → ④ v3_color 소급 재조립은 보스 검토 후(**테디노트 1권 먼저 눈으로 확인**).
+- **P03-02 #60 로그 절대 시각 · OpenCode-Session CI 하드 제약 · BKL-OCR-001 어댑터 완료 (2027-01-02)** — 로모 OpenCode 신규 정식 하네스 세션(`[P03-02]`)에서 `task/P03-02-log-time-ci-session-guard-JKWS` 브랜치로 3건 처리: ① **#60** `nightly_batch.py log()`에 절대 시각 `[YYYY-MM-DD HH:MM:SS.sss | {elapsed:7.1f}s]` 병기(`datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]`, `flush=True` 유지) + `test_nightly_batch_fixes.py` `Test60LogAbsoluteTime` 2건 ② **OpenCode-Session CI 하드 제약**: `.github/pull_request_template.md` 신설 + `.github/workflows/harness.yml`에 `session-guard` 잡과 PR 이벤트 `edited`·`labeled`·`unlabeled` 추가 + `scripts/check_pr_session.py`(`dev→stg` 승급 PR 자동 통과 · `no-lomo` 라벨 예외 · `task/*→dev`는 본문 `OpenCode-Session: ses_[A-Za-z0-9]+` 필수) + `test_check_pr_session.py` 14건 — 이번 PR 본문에 세션 ID를 넣어 **첫 실전 통과** 증명 ③ **BKL-OCR-001** 로컬 전용 래퍼 2종을 `scripts/pipeline/rebuild_batch.py` 별도 어댑터로 편입(표준 레이아웃 순차 `nightly_batch --rebuild`, 레거시 레이아웃 `--legacy-book`, 기본 `--plan`·`--run` 실행, 기존 `--rebuild` 본선 무변경) + `test_rebuild_batch.py` 5건. `pipeline` **125/125**·`scripts` **89/89**·`check_harness` 오류 0건·CJK 0건·PR #__TASK_PR__ → `dev` 머지(**Closes #60**) → 승급 PR(`dev→stg`, `compare/stg...dev ahead_by: 0`). **재조립은 미실행**(원본 zip·기존 PDF·`_old-*` 백업 무변경).
+- **다음 태스크**: ① `BKL-OCR-005` 2단계(#42 공통 OCR 엔진 호스트 — control 실제 앱·`ocr_ops` 연동) → ② v3_color 소급 재조립은 보스 검토 후(**테디노트 1권 먼저 눈으로 확인**) → ③ `BKL-OCR-003` 이슈 #41 잔여(표지/끝지 교체·자동 목차) · `BKL-OCR-004` 이슈 #37 로모 우선 GPU 자동 양보.
 
 
 ## 2. 활성 태스크
@@ -60,6 +61,7 @@ updated: 2027-01-02
 | P02-03 공통 OCR 비동기 연동·장애복구 설계 문서 | #42 | task/P02-03-async-ocr-recovery-doc | **완료** (PR #58) | 선행: P02-01·P02-02 / 후속: BKL-OCR-005 2단계 | QNAP 실물 개통·NAS 단절 4원칙·5단계 상태·원자적 6단계·Outbox·Reconciler 문서 + README·STATUS 갱신 + 하네스 0건·CJK 0건 | Pickle |
 | P02-04 P02 마감·세션정리(문서 5종) | - | task/P02-04-session-close-JKWS | **완료** (PR #61) | 선행: P02-01~03·13권 완주·테디노트 실험 / 후속: v3_color 정식 병합 | STATUS·백로그 3차·P02 회고(P01-02-11~13 보완)·#세션프롬프트·색인 + 하네스 0건·CJK 0건 | OpenCode |
 | P03-01 v3_color 정식 병합(RGB 컬러 보존·상단 내용 보호 마스크) | BKL-OCR-011 | task/P03-01-v3-color-top-protect-JKWS | **완료** (PR #63) | 선행: 13권 v3 완주·테디노트 실험 / 후속: 소급 재조립 검토 | v3_color 기본 ON + --v3-gray 레거시 + 상단 보호 마스크 + 단위 7건 + 하네스 0건 + dev→stg 승급 | OpenCode |
+| P03-02 #60 로그 시각 · OpenCode-Session CI 가드 · BKL-OCR-001 어댑터 | #60 | task/P03-02-log-time-ci-session-guard-JKWS | **완료** (PR #__TASK_PR__) | 선행: P03-01 / 후속: BKL-OCR-005 2단계 | `log()` 절대 시각 + PR 본문 `OpenCode-Session` CI 하드 제약 + `rebuild_batch.py` 어댑터 + 단위 7건 + 하네스 0건 + dev→stg 승급 | OpenCode |
 
 ## 3. 완료된 태스크
 
@@ -92,6 +94,7 @@ updated: 2027-01-02
 | P02-03 공통 OCR 비동기 연동·장애복구 설계 문서 | QNAP 실물 개통(`DataVol1`·`svc_ocr`·`svc_files`·`worker_ocr`·`worker_file`·양방향 마운트)·NAS 단절 4원칙·5단계 상태 계약·예약 우선 6단계·Outbox·Reconciler | **문서 4파일·코드 0건·PR #58·PR #59 승급·ahead_by 0** | [PR #58](https://github.com/jkoogit/jkPdfOcr/pull/58) |
 | P02-04 P02 마감·세션정리 | STATUS·백로그 3차·P02 회고(P01-02-11~13 보완)·#세션프롬프트·README_주제 색인 3곳 | **문서만(코드 0건)·check_harness 0건·CJK 0건·scripts 테스트 PASS·PR #61·승급 ahead_by 0** | [PR #61](https://github.com/jkoogit/jkPdfOcr/pull/61) |
 | P03-01 v3_color 정식 병합 | v3_color(RGB 컬러 보존 orig·chroma 14~32)·상단 내용 보호 마스크(lum<90/chroma>=45 첫 행-8px)·`--v3-gray` 레거시 + `nightly_batch.py` CLI·인자 전파 + 단위테스트 7건(111→118) | **pipeline 118/118·scripts 75/75·하네스 0건·CJK 0건·PR #63·승급 ahead_by 0** | [PR #63](https://github.com/jkoogit/jkPdfOcr/pull/63) |
+| P03-02 로그 절대 시각·CI 하드 제약·재조립 어댑터 | #60 `log()` 절대 시각(+테스트 2) · `OpenCode-Session` PR 가드 CI(+테스트 14) · `BKL-OCR-001` `rebuild_batch.py` 어댑터(+테스트 5) | **pipeline 125/125·scripts 89/89·하네스 0건·CJK 0건·PR #__TASK_PR__·승급 ahead_by 0** | [PR #__TASK_PR__](https://github.com/jkoogit/jkPdfOcr/pull/__TASK_PR__) |
 
 
 ## 4. 확정된 다음 작업 대상 (세분화 계획 — 보스 지시: 대형 작업 분할)
@@ -107,13 +110,13 @@ updated: 2027-01-02
 - **P01-03-01** PRD: 9대 기능 → 요건 매핑 / **P01-03-02** 출판 용어 → 코드 마스터
 - **P01-04-01** 아키텍처 (파이프라인·폴더 라이프사이클·**처리량 전략**) / **P01-04-02** 데이터 모델 DDL(8테이블) / **P01-04-03** API 계약 (엔진 어댑터·로모·내부)
 
-## 5. 기준 이슈 (열린 이슈 5건)
+## 5. 기준 이슈 (열린 이슈 4건)
 
 - [#1 [0001-PLAN] jkPdfOcr 킥오프 — PDF OCR 파이프라인 기획·설계·분석](https://github.com/jkoogit/jkPdfOcr/issues/1) (OPEN)
 - [#37 [기획] 로모 우선 GPU 자동 양보](https://github.com/jkoogit/jkPdfOcr/issues/37) (OPEN)
 - [#41 [기획] 후처리 보정 옵션 5종](https://github.com/jkoogit/jkPdfOcr/issues/41) (OPEN)
 - [#42 [기획] 공통 OCR 엔진 호스트 — 비동기 공정 큐·캐시·장애 폴백·분석 관리 DB/API](https://github.com/jkoogit/jkPdfOcr/issues/42) (OPEN)
-- [#60 [개선] nightly_batch.py log()에 절대 시각(YYYY-MM-DD HH:MM:SS.sss) 병기](https://github.com/jkoogit/jkPdfOcr/issues/60) (OPEN)
+- ~~#60 [개선] nightly_batch.py log()에 절대 시각 병기~~ — **CLOSED** (`P03-02`, PR #__TASK_PR__의 `Closes #60`)
 
 ## 6. 확정 결정 요약
 
@@ -169,3 +172,4 @@ updated: 2027-01-02
 | 2027-01-02 | P02 | 테디노트 실험 | Pickle | 테디노트 10장 v3_color(RGB 컬러 보존 + 상단 내용 보호 마스크) 읽기 전용 실험 — vivid 컬러 0%→100%·+1.0초/면·실제 절단 18면 구출·148면 쪽번호 절단 오해 정정·저장소 미병합 | Pickle | - | [P02 회고](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | 읽기 전용 실험 |
 | 2027-01-02 | P02 | P02-04 | OpenCode | P02 마감·세션정리: STATUS 갱신(P02-02·P02-03·P01-02-14 보완·13권 완주·테디노트 실험·#60) + 백로그 3차 현행화 + P02 회고(P01-02-11~13 보완) + #세션프롬프트 + README_주제 색인 3곳 · 빈 placeholder 삭제·JKWS 동기화 | OpenCode | Qwen4-35B | [P02 회고](/docs/03.개발/06.회고/270102_회고-P02_세션5단계_4각편대_13권완주_v3컬러실험.md) | PR #61 |
 | 2027-01-02 | P03 | P03-01 | OpenCode | v3_color 정식 병합: RGB 컬러 보존(orig, chroma 14~32) 기본 ON + 상단 내용 보호 마스크(lum<90·chroma>=45 첫 행 위 8px) + --v3-gray 흑백 레거시 + nightly_batch 인자 전파 + 단위테스트 7건(111→118) | OpenCode | Qwen4-35B | [P03-01 회고](/docs/03.개발/06.회고/270102_회고-P03-01_v3_color_RGB컬러보존_상단내용보호마스크.md) | PR #63 |
+| 2027-01-02 | P03 | P03-02 | OpenCode | #60 log() 절대 시각 병기 + OpenCode-Session PR CI 하드 제약(PR 템플릿·session-guard 잡·check_pr_session) + BKL-OCR-001 rebuild_batch 어댑터 편입 + 단위테스트 7건·scripts 14건 | OpenCode | Qwen4-35B | [P03-02 회고](/docs/03.개발/06.회고/270102_회고-P03-02_CI세션가드_log절대시각_BKL-OCR-001어댑터.md) | PR #__TASK_PR__ |
