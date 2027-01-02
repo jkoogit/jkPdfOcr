@@ -350,7 +350,8 @@ def load_pepper_text(pepper_dir, pg):
 
 
 def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
-                      post_stats=None, canvas_wh=None, size_page=None):
+                      post_stats=None, canvas_wh=None, size_page=None,
+                      v3_color=True):
     """면 이미지 후처리 — auto는 3중 게이트+v3 클린 스캔, 그 외 trim → enhance.
 
     반환: reportlab drawImage 용 드로어블.
@@ -392,7 +393,8 @@ def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
                 bounds = scale_bounds(cb, ext['width'], ext['height'], iw, ih)
     pil, einfo, tinfo = postprocess_page_image(pil, bounds,
                                                enhance=enhance_mode,
-                                               trim=trim_mode)
+                                               trim=trim_mode,
+                                               v3_color=v3_color)
     if post_stats is not None:
         if enhance_mode != 'off':
             enh = post_stats.setdefault('enhance', {})
@@ -427,7 +429,7 @@ def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
 
 def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
               runaway_pages=None, enhance_mode='off', trim_mode='off',
-              post_stats=None, normalize_size='off'):
+              post_stats=None, normalize_size='off', v3_color=True):
     """page_imgs: [(pg, img_path), ...] → searchable PDF 조립.
 
     순백 면: 이미지만 (텍스트 레이어 비움). 폭주 면: OCRia 폴백.
@@ -517,7 +519,7 @@ def build_pdf(page_imgs, out_path, cache, pepper_dir, doc_id, build_ver,
         # all off면 원본 경로 그대로.
         drawable = _postprocess_page(img, pg, cache, enhance_mode, trim_mode,
                                      post_stats, canvas_wh=canvas_wh,
-                                     size_page=size_page)
+                                     size_page=size_page, v3_color=v3_color)
         if canvas_wh is not None:
             W, H = canvas_wh
             nmeta = size_page.get(str(pg), {})
@@ -1222,7 +1224,7 @@ def move_original(kind, path, yymmdd, success):
 
 def process_job(kind, path, yymmdd, dry_run=False,
                 enhance_mode='off', trim_mode='off', mode='service',
-                normalize_size='off'):
+                normalize_size='off', v3_color=True):
     """단일 잡 처리: 면 추출 → Phase 1(GPU) → Phase 2(CPU) → 검증 → 이동.
 
     안전장치: ALL PASS 시에만 req_done 이동 / 실패 시 req_fail 이동(원본 보존).
@@ -1301,7 +1303,8 @@ def process_job(kind, path, yymmdd, dry_run=False,
                                   enhance_mode=enhance_mode,
                                   trim_mode=trim_mode,
                                   post_stats=post_stats,
-                                  normalize_size=normalize_size),
+                                  normalize_size=normalize_size,
+                                  v3_color=v3_color),
                 JOB_TIMEOUT, 'PDF 조립'),
             'PDF 조립')
         log(f'조립 통계: {stats}')
@@ -1381,7 +1384,9 @@ GATE_THRESHOLDS = (
     ('③ skip_color',
      'vivid_ratio(chroma>=60) >= 0.05 — 색조 낀 본문은 통과(v3_clean)'),
     ('④ v3_clean',
-     '위 스킵 아님 — 책상 마스킹 · 중립 그레이 · 조명 평탄화+Otsu 스트레치 · 약한 샤프닝'),
+     '위 스킵 아님 — 책상 마스킹 · 중립 그레이 · 조명 평탄화+Otsu 스트레치 · 약한 샤프닝'
+     ' · P03-01 v3_color(기본 ON): 상단 내용 보호 마스크 + 채도 14~32 컬러 전경만'
+     ' 원본 RGB 복원 — --v3-gray는 순수 흑백 레거시'),
 )
 
 
@@ -1544,7 +1549,7 @@ def _write_analysis_report(book_dir, report):
 
 
 def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
-                 mode='service', normalize_size='off'):
+                 mode='service', normalize_size='off', v3_color=True):
     """기존 책 폴더 CPU 전용 재조립 (P01-02-16 프로토타입 · P01-02-17 v2).
 
     전제: book_dir 안에 _pepper_cache/ + _bbox_cache.json + verify.json +
@@ -1630,7 +1635,8 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
                           build_ver, runaway_pages=set(runaway),
                           enhance_mode=enhance_mode, trim_mode=trim_mode,
                           post_stats=post_stats,
-                          normalize_size=normalize_size)
+                          normalize_size=normalize_size,
+                          v3_color=v3_color)
         t_build = time.time() - t0
         log(f'  재조립 완료: {t_build:.1f}초 ({t_build / n_pages:.3f}초/면)')
 
@@ -1743,7 +1749,7 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
 
 
 def run_batch(limit=None, dry_run=False, enhance_mode='off', trim_mode='off',
-              mode='service', normalize_size='off'):
+              mode='service', normalize_size='off', v3_color=True):
     """--run 엔트리: discover_jobs → 잡별 process_job → 요약.
 
     P01-02-16 후처리 옵션은 잡별 process_job으로 전달 (기본 off — 기존 동작).
@@ -1766,7 +1772,8 @@ def run_batch(limit=None, dry_run=False, enhance_mode='off', trim_mode='off',
         try:
             res = process_job(kind, path, yymmdd, dry_run=dry_run,
                               enhance_mode=enhance_mode, trim_mode=trim_mode,
-                              mode=mode, normalize_size=normalize_size)
+                              mode=mode, normalize_size=normalize_size,
+                              v3_color=v3_color)
             results.append(res)
             if not dry_run and not res.get('all_pass'):
                 n_fail += 1
@@ -1868,22 +1875,24 @@ def _parse_postprocess_opts(args):
     --trim-shadow    off|auto        (기본 off)
     --mode           service|analysis (기본 service)
     --normalize-size off|max         (기본 off — P01-02-17 v2 크기 표준화)
+    --v3-gray                        (P03-01: v3_clean을 순수 흑백 레거시로 — 기본은 v3_color)
 
-    반환: (enhance_mode, trim_mode, mode, normalize_size, err)
+    반환: (enhance_mode, trim_mode, mode, normalize_size, v3_color, err)
     — err가 None이면 성공.
     """
     enhance_mode = 'off'
     trim_mode = 'off'
     mode = 'service'
     normalize_size = 'off'
+    v3_color = '--v3-gray' not in args
     if '--enhance-paper' in args:
         i = args.index('--enhance-paper')
         try:
             enhance_mode = args[i + 1]
         except IndexError:
-            return None, None, None, None, '--enhance-paper 뒤 값 필요 (off|auto|strong)'
+            return None, None, None, None, None, '--enhance-paper 뒤 값 필요 (off|auto|strong)'
         if enhance_mode not in ENHANCE_MODES:
-            return None, None, None, None, (
+            return None, None, None, None, None, (
                 f'--enhance-paper 값 오류: {enhance_mode!r} '
                 f'(허용: {ENHANCE_MODES})')
     if '--trim-shadow' in args:
@@ -1891,30 +1900,30 @@ def _parse_postprocess_opts(args):
         try:
             trim_mode = args[i + 1]
         except IndexError:
-            return None, None, None, None, '--trim-shadow 뒤 값 필요 (off|auto)'
+            return None, None, None, None, None, '--trim-shadow 뒤 값 필요 (off|auto)'
         if trim_mode not in TRIM_MODES:
-            return None, None, None, None, (
+            return None, None, None, None, None, (
                 f'--trim-shadow 값 오류: {trim_mode!r} (허용: {TRIM_MODES})')
     if '--mode' in args:
         i = args.index('--mode')
         try:
             mode = args[i + 1]
         except IndexError:
-            return None, None, None, None, '--mode 뒤 값 필요 (service|analysis)'
+            return None, None, None, None, None, '--mode 뒤 값 필요 (service|analysis)'
         if mode not in ('service', 'analysis'):
-            return None, None, None, None, (
+            return None, None, None, None, None, (
                 f'--mode 값 오류: {mode!r} (허용: service|analysis)')
     if '--normalize-size' in args:
         i = args.index('--normalize-size')
         try:
             normalize_size = args[i + 1]
         except IndexError:
-            return None, None, None, None, '--normalize-size 뒤 값 필요 (off|max)'
+            return None, None, None, None, None, '--normalize-size 뒤 값 필요 (off|max)'
         if normalize_size not in NORMALIZE_SIZE_MODES:
-            return None, None, None, None, (
+            return None, None, None, None, None, (
                 f'--normalize-size 값 오류: {normalize_size!r} '
                 f'(허용: {NORMALIZE_SIZE_MODES})')
-    return enhance_mode, trim_mode, mode, normalize_size, None
+    return enhance_mode, trim_mode, mode, normalize_size, v3_color, None
 
 
 def main():
@@ -1955,14 +1964,15 @@ def main():
             except (IndexError, ValueError):
                 log(f'ERROR: --limit 뒤 정수 필요: {args}')
                 sys.exit(1)
-        enhance_mode, trim_mode, mode, normalize_size, err = \
+        enhance_mode, trim_mode, mode, normalize_size, v3_color, err = \
             _parse_postprocess_opts(args)
         if err:
             log(f'ERROR: {err}')
             sys.exit(1)
         sys.exit(run_batch(limit=limit, dry_run=dry_run,
                            enhance_mode=enhance_mode, trim_mode=trim_mode,
-                           mode=mode, normalize_size=normalize_size))
+                           mode=mode, normalize_size=normalize_size,
+                           v3_color=v3_color))
     elif '--rebuild' in args:
         ri = args.index('--rebuild')
         try:
@@ -1970,7 +1980,7 @@ def main():
         except IndexError:
             log(f'ERROR: --rebuild 뒤 책 폴더 경로 필요: {args}')
             sys.exit(1)
-        enhance_mode, trim_mode, mode, normalize_size, err = \
+        enhance_mode, trim_mode, mode, normalize_size, v3_color, err = \
             _parse_postprocess_opts(args)
         if err:
             log(f'ERROR: {err}')
@@ -1978,7 +1988,8 @@ def main():
         try:
             res = rebuild_book(book_dir, enhance_mode=enhance_mode,
                                trim_mode=trim_mode, mode=mode,
-                               normalize_size=normalize_size)
+                               normalize_size=normalize_size,
+                               v3_color=v3_color)
         except Exception as e:  # noqa: BLE001
             log(f'재조립 실패: {e}')
             sys.exit(2)
@@ -1998,6 +2009,7 @@ def main():
         log('               --enhance-paper off|auto|strong  (흰종이 보정)')
         log('               --trim-shadow off|auto           (그림자 마스킹)')
         log('               --normalize-size off|max         (크기 표준화)')
+        log('               --v3-gray                        (v3_clean 순수 흑백 레거시 — 기본 v3_color)')
         log('               --mode service|analysis          (analysis: 보고서)')
         sys.exit(0)
 

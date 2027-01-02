@@ -411,10 +411,12 @@ class TestEnhancePaperV2(unittest.TestCase):
     """P01-02-17 v2 ①: auto 순백화 스트레치 + before/after 메트릭."""
 
     def test_auto_background_converges_to_white(self):
-        """auto 적용 후 배경 중앙값 전→후 상승, 순백(≥248) 수렴."""
+        """auto 적용 후 배경 중앙값 전→후 상승, 순백(≥248) 수렴 (흑백 레거시 경로)."""
         img = _yellowed_photo_page()
         before = np.asarray(img.convert('L'), dtype=np.float32)
-        out, info = enhance_paper(img, mode='auto')
+        # P03-01: 순백 수렴은 v3_color=False(--v3-gray) 레거시 경로로 검증한다
+        #   (v3_color 기본 ON은 누런 종이의 chroma 14~32 구간을 일부 남김).
+        out, info = enhance_paper(img, mode='auto', v3_color=False)
         self.assertEqual(info['action'], 'v3_clean')
         after = np.asarray(out.convert('L'), dtype=np.float32)
         h = before.shape[0]
@@ -493,12 +495,12 @@ class TestStretchInkPreservation01(unittest.TestCase):
     상승 (c) frac>=250 과도하지 않음(획 유실 가드).
     """
 
-    def _auto_and_v1(self, img):
+    def _auto_and_v1(self, img, v3_color=True):
         """(auto 최종 휘도, v1 divide 참조 휘도, 잉크 마스크, info)."""
         gray = ip._gray_of(ip._as_rgb_array(img))
         ink_mask = gray < 128
         lum_v1 = _divide_lum(img)
-        out, info = enhance_paper(img, mode='auto')
+        out, info = enhance_paper(img, mode='auto', v3_color=v3_color)
         lum_v2 = np.asarray(out.convert('L'), dtype=np.float32)
         return lum_v2, lum_v1, ink_mask, info
 
@@ -558,7 +560,8 @@ class TestStretchInkPreservation01(unittest.TestCase):
         # row_h=6, gap=100 → 잉크 ~4% (3~5% 목표)
         img = _text_page(w=600, h=900, row_h=6, gap=100, ink_val=30,
                          bg_base=200, seed=123)
-        lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img)
+        # P03-01: 순백 수렴(≥248)은 흑백 레거시(v3_color=False) 경로로 검증
+        lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img, v3_color=False)
         self.assertEqual(info['action'], 'v3_clean')
         ink_frac = float(ink_mask.mean())
         self.assertGreaterEqual(ink_frac, 0.02)   # ~4% (허용 범위 2~6%)
@@ -582,7 +585,8 @@ class TestStretchInkPreservation01(unittest.TestCase):
         # row_h=7, gap=120 → 잉크 ~4%, 누런 배경 (chroma < skip_color 임계)
         img = _text_page(w=600, h=900, row_h=7, gap=120, ink_val=30,
                          bg_base=200, seed=7, yellowed=True)
-        lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img)
+        # P03-01: 순백 수렴(≥248)은 흑백 레거시(v3_color=False) 경로로 검증
+        lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img, v3_color=False)
         self.assertEqual(info['action'], 'v3_clean')
         v1_p1, v1_mean = _ink_stats(lum_v1, ink_mask)
         v2_p1, v2_mean = _ink_stats(lum_v2, ink_mask)
@@ -625,7 +629,8 @@ class TestPostprocessOrderV2(unittest.TestCase):
         """그림자 띠 면: trim='auto' + enhance='auto' → 그림자 밴드 255 마스킹."""
         img = _shadow_on_yellowed(shadow_top=50)
         out, einfo, tinfo = postprocess_page_image(
-            img, (60, 120, 340, 440), enhance='auto', trim='auto')
+            img, (60, 120, 340, 440), enhance='auto', trim='auto',
+            v3_color=False)  # P03-01: 흑백 레거시 경로로 그림자 마스킹 검증
         self.assertEqual(tinfo['action'], 'applied')
         self.assertGreaterEqual(tinfo['sides']['top'], 3)
         self.assertEqual(einfo['action'], 'v3_clean')
@@ -811,24 +816,35 @@ class TestNormalizeSizeCliV2(unittest.TestCase):
     """P01-02-17 v2 ⑤: --normalize-size 파싱 + build_pdf 통합."""
 
     def test_parse_default_off(self):
-        e, t, m, ns, err = nb._parse_postprocess_opts([])
+        e, t, m, ns, vc, err = nb._parse_postprocess_opts([])
         self.assertIsNone(err)
         self.assertEqual((e, t, m, ns), ('off', 'off', 'service', 'off'))
+        self.assertTrue(vc)  # P03-01: v3_color 기본 ON
 
     def test_parse_max_allowed(self):
-        e, t, m, ns, err = nb._parse_postprocess_opts(
+        e, t, m, ns, vc, err = nb._parse_postprocess_opts(
             ['--enhance-paper', 'auto', '--trim-shadow', 'auto',
              '--normalize-size', 'max', '--mode', 'analysis'])
         self.assertIsNone(err)
         self.assertEqual((e, t, m, ns),
                          ('auto', 'auto', 'analysis', 'max'))
+        self.assertTrue(vc)
+
+    def test_parse_v3_gray_flag(self):
+        """P03-01: --v3-gray는 v3_color=False (순수 흑백 레거시) — 값 없음."""
+        e, t, m, ns, vc, err = nb._parse_postprocess_opts(
+            ['--enhance-paper', 'auto', '--trim-shadow', 'auto',
+             '--v3-gray'])
+        self.assertIsNone(err)
+        self.assertEqual((e, t), ('auto', 'auto'))
+        self.assertFalse(vc)
 
     def test_parse_invalid_raises_err(self):
-        _e, _t, _m, _ns, err = nb._parse_postprocess_opts(
+        _e, _t, _m, _ns, _vc, err = nb._parse_postprocess_opts(
             ['--normalize-size', 'bogus'])
         self.assertIsNotNone(err)
         self.assertIn('--normalize-size', err)
-        _e, _t, _m, _ns, err2 = nb._parse_postprocess_opts(
+        _e, _t, _m, _ns, _vc, err2 = nb._parse_postprocess_opts(
             ['--normalize-size'])
         self.assertIsNotNone(err2)
 
@@ -1078,7 +1094,8 @@ class TestV3GatesAndCleanScan(unittest.TestCase):
     def test_gate_pale_tint_body_passes_v3_clean(self):
         """옅은 색조 본문: color_ratio>=0.12여도 vivid_ratio<0.05 → v3_clean 통과."""
         img = _pale_tinted_body_page()
-        out, info = enhance_paper(img, mode='auto')
+        # P03-01: 중립 그레이스케일 단언은 흑백 레거시(v3_color=False) 경로로 검증
+        out, info = enhance_paper(img, mode='auto', v3_color=False)
         self.assertEqual(info['action'], 'v3_clean')
         self.assertNotEqual(out, img)
         m = info['metrics']
@@ -1263,6 +1280,191 @@ class TestV3GatesAndCleanScan(unittest.TestCase):
             saved = json.load(f)
         self.assertEqual(saved['gate']['pages']['1']['crop_px']['left'],
                          gate['pages']['1']['crop_px']['left'])
+
+
+def _v3_color_page(w=520, h=700, box=(300, 120, 470, 300)):
+    """P03-01: 중성 흰 종이 + 검은 글자 + 빨간 테두리 박스(컬러 전경) 합성 면.
+
+    vivid_ratio ~1.1%(<0.05)·dark_ratio ~0.07(<0.25)·dark60 ~0.064(<0.10)·
+    bg_med ~222(>=160) — 3중 게이트를 통과해 v3_clean 대상이다.
+    반환: (PIL.Image, box).
+    """
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    lum = 246 - 16 * (y / h)          # 중성 그라데이션 (조명 차이 → skip_uniform 아님)
+    arr = np.stack([lum, lum, lum], axis=2)
+    for row in range(60, h - 60, 46):
+        arr[row:row + 5, 40:400, :] = 40.0      # 검은 글자(dark60 < 0.10)
+    bx0, by0, bx1, by1 = box
+    t = 6
+    red = (205.0, 35.0, 35.0)                   # chroma 170 — 컬러 전경
+    arr[by0:by0 + t, bx0:bx1, :] = red
+    arr[by1 - t:by1, bx0:bx1, :] = red
+    arr[by0:by1, bx0:bx0 + t, :] = red
+    arr[by0:by1, bx1 - t:bx1, :] = red
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8),
+                           mode='RGB'), box
+
+
+def _top_content_page(w=700, h=900, kind='title', content_row=120):
+    """P03-01 상단 내용 보호 마스크용 면: 책상(0..100) + 종이(100..) + bbox(240,240,460,680).
+
+    kind='title' : bbox 위 content_row 에 검은 제목 띠(lum 30 < 90)
+    kind='badge' : bbox 위 content_row 에 빨간 배지(chroma 160 >= 45)
+    kind='none'  : 상단 내용 없음(보호 미발동 대조군)
+    """
+    rng = np.random.default_rng(5)
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    arr = np.stack([178 + 6 * (x / w), 178 + 4 * (y / h),
+                    174 + 3 * (x / w)], axis=2).astype(np.float32)
+    x0, x1, y0, y1 = 180, 520, 100, 740
+    pr = 242 - 16 * ((x - x0) / (x1 - x0)) - 10 * ((y - y0) / (y1 - y0))
+    pg = 240 - 15 * ((x - x0) / (x1 - x0)) - 9 * ((y - y0) / (y1 - y0))
+    pb = 234 - 14 * ((x - x0) / (x1 - x0)) - 8 * ((y - y0) / (y1 - y0))
+    paper = np.stack([pr, pg, pb], axis=2)
+    arr[y0:y1, x0:x1, :] = paper[y0:y1, x0:x1, :]
+    arr += rng.normal(0, 2.0, arr.shape)
+    for row in range(250, 680, 24):
+        arr[row:row + 8, 240:460, :] = 40.0     # 본문(BBox 안)
+    if kind == 'title':
+        arr[content_row:content_row + 9, 220:440, :] = 30.0
+    elif kind == 'badge':
+        arr[content_row:content_row + 20, 390:440, :] = (200.0, 40.0, 40.0)
+    elif kind != 'none':
+        raise ValueError(kind)
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8),
+                           mode='RGB'), (240, 240, 460, 680)
+
+
+class TestV3ColorAndTopProtect(unittest.TestCase):
+    """P03-01: v3_color RGB 컬러 보존(기본 ON) · --v3-gray 호환 · 상단 내용 보호 마스크."""
+
+    def test_v3_color_preserves_color_and_white_paper(self):
+        """① v3_color 기본: 빨간 테두리 컬러 전경 유지 + 종이 배경 순백·무채색."""
+        img, box = _v3_color_page()
+        out, info = enhance_paper(img, mode='auto')
+        self.assertEqual(info['action'], 'v3_clean')
+        self.assertTrue(info['v3_color'])
+        self.assertTrue(info['metrics']['v3_color'])
+        self.assertIsNot(out, img)
+        self.assertEqual(out.mode, 'RGB')
+        self.assertEqual(out.size, img.size)
+        arr = np.asarray(out.convert('RGB'), dtype=np.float32)
+        bx0, by0, bx1, by1 = box
+        # 빨간 테두리(alpha=1)는 원본 RGB 그대로 보존
+        px = arr[by0 + 2, (bx0 + bx1) // 2]
+        self.assertGreaterEqual(float(px[0] - px[1]), 120.0)
+        self.assertGreaterEqual(float(px[0] - px[2]), 120.0)
+        # 종이 배경(chroma<14)은 v3 그레이스케일 base → 순백·무채색
+        paper = arr[5:40, 40:480]
+        self.assertGreaterEqual(float(np.median(paper[..., 0])), 245.0)
+        self.assertLessEqual(float(np.abs(paper[..., 0] - paper[..., 2]).max()), 2.0)
+        # 컬러 vivid_ratio after > 0 (원본 컬러 보존), 텍스트는 검게 유지
+        self.assertGreater(info['metrics']['vivid_ratio_after'], 0.0)
+        self.assertLess(float(np.median(arr[62:65, 100:300])), 90.0)
+
+    def test_v3_gray_flag_keeps_pure_grayscale(self):
+        """② --v3-gray(v3_color=False): 출력은 순수 흑백(채널 동일) — 컬러 미보존."""
+        img, box = _v3_color_page()
+        out, info = enhance_paper(img, mode='auto', v3_color=False)
+        self.assertEqual(info['action'], 'v3_clean')
+        self.assertFalse(info['v3_color'])
+        self.assertFalse(info['metrics']['v3_color'])
+        arr = np.asarray(out.convert('RGB'), dtype=np.float32)
+        self.assertTrue((arr[..., 0] == arr[..., 1]).all())
+        self.assertTrue((arr[..., 1] == arr[..., 2]).all())
+        bx0, by0, bx1, by1 = box
+        px = arr[by0 + 2, (bx0 + bx1) // 2]
+        self.assertEqual(float(px[0] - px[1]), 0.0)   # 빨간 테두리가 회색으로
+        # postprocess_page_image 경유 전달 확인 (기본 True · False 전달)
+        _o, e_def, _t = postprocess_page_image(img, None, enhance='auto',
+                                               trim='off')
+        self.assertTrue(e_def['v3_color'])
+        _o, e_gray, _t = postprocess_page_image(img, None, enhance='auto',
+                                                trim='off', v3_color=False)
+        self.assertFalse(e_gray['v3_color'])
+
+    def test_top_protect_keeps_dark_title(self):
+        """③-a 상단 보호 마스크: lum<90 제목 띠 첫 행 위 8px 까지만 마스킹 (미절단)."""
+        img, bbox = _top_content_page(kind='title', content_row=120)
+        arr = ip._as_rgb_array(img)
+        gray = ip._gray_of(arr)
+        chroma = arr.max(axis=2) - arr.min(axis=2)
+        plain = ip.detect_desk_mask(gray, bbox)
+        prot = ip.detect_desk_mask(gray, bbox, chroma=chroma)
+        self.assertGreater(plain['top']['mask_px'], 120)   # 보호 없으면 제목을 먹는다
+        self.assertEqual(prot['top']['content_top'], 120)
+        self.assertEqual(prot['top']['mask_px'], 120 - 8)
+        self.assertEqual(prot['top']['mask_px_v3'], plain['top']['mask_px'])
+        # 하/좌/우 마스킹은 그대로
+        for side in ('bottom', 'left', 'right'):
+            self.assertEqual(prot[side]['mask_px'], plain[side]['mask_px'])
+        out, info = enhance_paper(img, mode='auto', bbox=bbox, desk_mask=True)
+        m = info['metrics']
+        self.assertEqual(m['crop_px']['top'], 112)
+        self.assertEqual(m['top_protect'],
+                         {'content_top': 120,
+                          'top_before': plain['top']['mask_px'],
+                          'top_after': 112})
+        o = np.asarray(out.convert('L'), dtype=np.float32)
+        self.assertLess(float(np.median(o[121:127, 240:420])), 120.0)  # 제목 잉크 보존
+        self.assertGreaterEqual(float(o[100:110, :].min()), 250.0)     # 위 띠는 흰색
+
+    def test_top_protect_keeps_red_badge(self):
+        """③-b 상단 보호 마스크: chroma>=45 빨간 배지 미절단 (컬러도 보존)."""
+        img, bbox = _top_content_page(kind='badge', content_row=110)
+        arr = ip._as_rgb_array(img)
+        gray = ip._gray_of(arr)
+        chroma = arr.max(axis=2) - arr.min(axis=2)
+        plain = ip.detect_desk_mask(gray, bbox)
+        prot = ip.detect_desk_mask(gray, bbox, chroma=chroma)
+        self.assertEqual(prot['top']['content_top'], 110)
+        self.assertEqual(prot['top']['mask_px'], 110 - 8)
+        self.assertLess(prot['top']['mask_px'], plain['top']['mask_px'])
+        out, info = enhance_paper(img, mode='auto', bbox=bbox, desk_mask=True)
+        self.assertEqual(info['metrics']['crop_px']['top'], 102)
+        rgb = np.asarray(out.convert('RGB'), dtype=np.float32)
+        px = rgb[120, 415]
+        self.assertGreaterEqual(float(px[0] - px[1]), 120.0)  # 배지 컬러 보존
+        self.assertGreaterEqual(float(px[0]), 150.0)
+
+    def test_top_protect_noop_without_content(self):
+        """③-c 상단 내용이 없으면 마스킹 깊이 불변 (보호 미발동)."""
+        img, bbox = _top_content_page(kind='none')
+        arr = ip._as_rgb_array(img)
+        gray = ip._gray_of(arr)
+        chroma = arr.max(axis=2) - arr.min(axis=2)
+        plain = ip.detect_desk_mask(gray, bbox)
+        prot = ip.detect_desk_mask(gray, bbox, chroma=chroma)
+        self.assertEqual(prot['top']['mask_px'], plain['top']['mask_px'])
+        self.assertNotIn('content_top', prot['top'])
+        out, info = enhance_paper(img, mode='auto', bbox=bbox, desk_mask=True)
+        self.assertEqual(info['metrics']['top_protect'],
+                         {'content_top': None,
+                          'top_before': plain['top']['mask_px'],
+                          'top_after': plain['top']['mask_px']})
+        # --v3-gray(레거시)는 상단 보호 없음 — 같은 마스킹 깊이
+        out_g, info_g = enhance_paper(img, mode='auto', bbox=bbox,
+                                      desk_mask=True, v3_color=False)
+        self.assertEqual(info_g['metrics']['crop_px']['top'],
+                         plain['top']['mask_px'])
+        self.assertEqual(info_g['metrics']['top_protect']['content_top'], None)
+
+    def test_skip_gates_preserve_original_with_v3_color_default(self):
+        """④ v3_color 기본 ON에서도 skip_* 3중 게이트는 원본 바이트 보존."""
+        cases = (
+            (_uniform_white_scan(), 'skip_uniform'),
+            (_dark_inverted_box_page(), 'skip_dark_or_photo'),
+            (_color_cover_page(), 'skip_color'),
+        )
+        for img, expect in cases:
+            out, info = enhance_paper(img, mode='auto', bbox=(60, 80, 440, 620),
+                                      desk_mask=True)
+            self.assertEqual(info['action'], expect)
+            self.assertIs(out, img)
+            np.testing.assert_array_equal(np.asarray(out), np.asarray(img))
+            self.assertEqual(info['metrics']['crop_px'],
+                             {'top': 0, 'bottom': 0, 'left': 0, 'right': 0})
+            self.assertNotIn('v3_color', info['metrics'])
 
 
 if __name__ == '__main__':
