@@ -24,6 +24,7 @@ r"""nightly_batch.py — 야간 배치 파이프라인 (P01-02-10 · P01-02-13).
 """
 import sys, os, re, json, time, glob, shutil, zipfile, difflib, subprocess
 from collections import Counter
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from text_normalize import normalize_line, pepper_plain_lines, join_orphan_context  # noqa: E402
@@ -98,7 +99,9 @@ T0 = time.time()
 
 
 def log(msg):
-    print(f'[{time.time() - T0:7.1f}s] {msg}', flush=True)
+    # #60: 절대 시각(로컬, 밀리초 3자리) + 누적 경과 초 병기
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+    print(f'[{now} | {time.time() - T0:7.1f}s] {msg}', flush=True)
 
 
 # ---------------------------------------------------------------------------
