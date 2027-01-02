@@ -4,9 +4,11 @@ r"""image_postprocess.py — 스캔 이미지 후처리 (P01-02-16 · 이슈 #41
 순수 CPU 결정론적 로직 (Pillow + NumPy + OpenCV(cv2, v3 조명 맵 전용) — GPU/LLM 없음):
   - enhance_paper()          : 흰종이 보정 — auto는 3중 결정론적 게이트(원본 휘도/채도
                                기준) 후 통과 면만 v3 클린 스캔(P01-02-18):
-                               ① 책상/여백 마스킹(120px 제한 해제·BBox+20px 보호)
-                               ② 중립 그레이스케일 ③ 큰 커널 조명 평탄화 + Otsu 잉크
-                               보존 스트레치 ④ 약한 샤프닝. strong은 기존 강보정.
+                               ① 책상/여백 마스킹(120px 제한 해제·BBox+20px 보호·상단
+                               내용 보호) ② 중립 그레이스케일 ③ 큰 커널 조명 평탄화 +
+                               Otsu 잉크 보존 스트레치 ④ 약한 샤프닝 ⑤ v3_color(기본
+                               ON, P03-01): 채도 14~32 컬러 전경만 원본 RGB 복원
+                               (--v3-gray는 순수 흑백). strong은 기존 강보정.
   - mask_border_shadow()     : 동적 그림자·검은 띠 마스킹 — BBox + 20px 하드 보호선,
                                #FFFFFF 흰색 마스킹 (크롭 없음 → BBox 좌표 오차 0%)
                                + 1px 조기 break 제거·밴드 완충 (P01-02-17 v2)
@@ -79,6 +81,16 @@ V3_STRETCH_HI_PCT = 12.0    # 종이 클래스 저백분위 → 백점
 UNSHARP_RADIUS = 2.0
 UNSHARP_PERCENT = 70
 UNSHARP_THRESHOLD = 2
+
+# P03-01: v3_color — RGB 컬러 보존(orig) + 상단 내용 보호 마스크 (확정 기본값)
+V3_COLOR_CHROMA_LO = 14.0   # 이하 채도: 무채색 → v3 그레이스케일 base
+V3_COLOR_CHROMA_HI = 32.0   # 이상 채도: 컬러 전경 100% 원본 RGB 보존
+TOP_INK_LUM = 90.0          # 상단 내용 판정: 진한 글자 휘도 임계
+TOP_INK_CHROMA = 45.0       # 상단 내용 판정: 컬러 배지·배너 채도 임계
+TOP_INK_MIN_PX = 8          # 행당 최소 강한 잉크 픽셀 수
+TOP_INK_BAND_ROWS = 48      # 첫 행 이후 띠 누적 범위(행)
+TOP_INK_MIN_BAND = 24       # 띠 최소 누적 픽셀 수
+TOP_PROTECT_PAD = 8         # 내용 첫 행 위로 남기는 여백 px
 
 # P01-02-17: auto 순백화 레벨 스트레치 (soft knee)
 AUTO_HI_PCT = 92.0          # 백지점: 밝은 배경 백분위 (p90~p95 사이)
@@ -347,13 +359,50 @@ def find_desk_edge_index(prof):
     return None
 
 
-def detect_desk_mask(gray, bbox):
+def _top_content_top(gray, chroma, bbox):
+    """bbox 위 상단 영역에서 '강한 글자/컬러' 띠의 첫 행을 찾는다 (P03-01).
+
+    강한 잉크(lum < TOP_INK_LUM) 또는 컬러(chroma >= TOP_INK_CHROMA) 화소가
+    행당 TOP_INK_MIN_PX 이상이면서, 그 행부터 TOP_INK_BAND_ROWS 행 안 누적이
+    TOP_INK_MIN_BAND 이상인 첫 행 y(px)를 돌려준다. 없으면 None.
+    """
+    h, w = gray.shape
+    y0 = int(round(bbox[1]))
+    lim = min(h - 1, max(0, y0))
+    if lim < 4:
+        return None
+    x0 = max(0, int(round(bbox[0])) - 40)
+    x1 = min(w, int(round(bbox[2])) + 40)
+    if x1 - x0 < 10:
+        return None
+    sub_g = gray[:lim, x0:x1]
+    sub_c = chroma[:lim, x0:x1]
+    m = (sub_g < TOP_INK_LUM) | (sub_c >= TOP_INK_CHROMA)
+    cnt = m.sum(axis=1)
+    rows = np.where(cnt >= TOP_INK_MIN_PX)[0]
+    if rows.size == 0:
+        return None
+    for r in rows:
+        a = max(0, int(r) - 2)
+        b = min(lim, int(r) + TOP_INK_BAND_ROWS)
+        if int(cnt[a:b].sum()) >= TOP_INK_MIN_BAND:
+            return int(r)
+    return None
+
+
+def detect_desk_mask(gray, bbox, chroma=None):
     """책상/어두운 여백 띠 검출 — 기존 120px 상한을 해제하고 bbox+20px 보호선까지.
 
     반환: {side: {'mask_px', 'edge_idx', 'margin_px'}} — side=top/bottom/left/right.
     mask_px는 이미지 가장자리부터 흰색(#FFFFFF)으로 마스킹할 깊이.
     경계에서 DESK_BUFFER_PX(3px) 종이 쪽 버퍼를 남기고, 어떤 경우에도
     BBox + SAFE_MARGIN_PX(20px) 보호선을 침범하지 않는다.
+
+    P03-01 상단 내용 보호 마스크: chroma(RGB 원본 채도 맵)가 주어지면 top 마스크가
+    bbox 위 OCR 누락 제목·배지·쪽번호를 자르지 않도록
+    mask_px = min(v3_mask, content_top - TOP_PROTECT_PAD) 로 제한한다.
+    보호가 걸리면 top 항목에 'content_top'·'mask_px_v3' 를 함께 남긴다.
+    하/좌/우 마스킹 로직은 그대로다.
     """
     h, w = gray.shape
     x0, y0, x1, y1 = [int(round(v)) for v in bbox]
@@ -371,9 +420,18 @@ def detect_desk_mask(gray, bbox):
             continue
         # bbox 가장자리에서 경계까지 거리 + 종이 쪽 버퍼, 보호선 + 1px 하한
         d_boundary = max(idx + 1 + DESK_BUFFER_PX, SAFE_MARGIN_PX + 1)
-        mask_px = margin - d_boundary
-        out[side] = {'mask_px': int(max(0, mask_px)), 'edge_idx': int(idx),
-                     'margin_px': int(margin)}
+        mask_px = int(max(0, margin - d_boundary))
+        entry = {'mask_px': mask_px, 'edge_idx': int(idx),
+                 'margin_px': int(margin)}
+        if side == 'top' and chroma is not None and mask_px > 0:
+            ct = _top_content_top(gray, chroma, bbox)
+            if ct is not None:
+                allowed = max(0, int(ct) - TOP_PROTECT_PAD)
+                if allowed < mask_px:
+                    entry['mask_px_v3'] = mask_px
+                    entry['content_top'] = int(ct)
+                    entry['mask_px'] = allowed
+        out[side] = entry
     return out
 
 
@@ -444,15 +502,17 @@ def _v3_estimate_bg(gray):
     return np.clip(bg, BG_FLOOR, 255.0)
 
 
-def _v3_flatten_and_stretch(gray):
+def _v3_flatten_and_stretch(gray, bg=None):
     """③ 조명 평탄화(L/bg×255) + Otsu 잉크 분할 기반 smoothstep 스트레치.
 
     Otsu로 잉크/종이를 이봉분리해 lo=p2(ink), hi=p12(paper) →
     t=(flat-lo)/(hi-lo) 클리프 후 smoothstep 3t²-2t³ × 255.
     잉크 면적이 0.2% 미만·20% 초과 또는 hi-lo<8이면 스트레치 생략.
+    bg 가 주어지면 조명 맵을 다시 계산하지 않고 재사용한다(P03-01 v3_color).
     반환: (float32 그레이스케일 0~255, info dict).
     """
-    bg = _v3_estimate_bg(gray)
+    if bg is None:
+        bg = _v3_estimate_bg(gray)
     flat = np.clip(gray / np.maximum(bg, BG_FLOOR) * 255.0, 0.0, 255.0)
     info = {}
     u8 = np.clip(flat, 0, 255).astype(np.uint8)
@@ -534,8 +594,58 @@ def _skip_metrics(metrics, gray, bbox):
     return metrics
 
 
-def _v3_clean_scan(img, arr, gray0, radius, bbox, desk_mask, mode, metrics):
+def _apply_desk_mask_rgb(arr, mask_info):
+    """detect_desk_mask 결과대로 RGB 배열 바깥 띠를 255(흰색)로 마스킹 (크기 불변)."""
+    out = arr.copy()
+    h, w = out.shape[:2]
+    m = mask_info
+    if m['top']['mask_px'] > 0:
+        out[:m['top']['mask_px'], :, :] = 255.0
+    if m['bottom']['mask_px'] > 0:
+        out[h - m['bottom']['mask_px']:, :, :] = 255.0
+    if m['left']['mask_px'] > 0:
+        out[:, :m['left']['mask_px'], :] = 255.0
+    if m['right']['mask_px'] > 0:
+        out[:, w - m['right']['mask_px']:, :] = 255.0
+    return out
+
+
+def _color_alpha(chroma):
+    """채도 → 컬러 보존 가중치 alpha (0=무채색 v3 그레이, 1=컬러 100% 보존).
+
+    V3_COLOR_CHROMA_LO 이하 0, V3_COLOR_CHROMA_HI 이상 1, 사이는 smoothstep.
+    """
+    t = np.clip((chroma - V3_COLOR_CHROMA_LO)
+                / float(V3_COLOR_CHROMA_HI - V3_COLOR_CHROMA_LO), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _zero_chroma_in_masks(chroma, mask_info):
+    """마스킹(흰색 255) 영역의 채도를 0 으로 — 마스킹 띠는 무채색 처리."""
+    out = chroma.copy()
+    h, w = out.shape
+    m = mask_info
+    if m['top']['mask_px'] > 0:
+        out[:m['top']['mask_px'], :] = 0
+    if m['bottom']['mask_px'] > 0:
+        out[h - m['bottom']['mask_px']:, :] = 0
+    if m['left']['mask_px'] > 0:
+        out[:, :m['left']['mask_px']] = 0
+    if m['right']['mask_px'] > 0:
+        out[:, w - m['right']['mask_px']:] = 0
+    return out
+
+
+def _v3_clean_scan(img, arr, gray0, radius, bbox, desk_mask, mode, metrics,
+                   v3_color=True):
     """v3_clean 통과 면 처리: ① 책상 마스킹 → ② 중립 그레이 → ③ 평탄화·스트레치 → ④ 샤프닝.
+
+    P03-01 v3_color(기본 ON): ① 책상 마스킹의 top 은 상단 내용 보호 마스크
+    (bbox 위 OCR 누락 제목·배지·쪽번호 첫 행 위 8px 까지만 마스킹)를 적용하고,
+    ②~④ 그레이스케일 결과를 base 로 하되 원본 채도 chroma 14~32 구간의 컬러
+    전경 화소만 원본 RGB(orig)로 smoothstep 블렌딩해 컬러를 보존한다.
+    v3_color=False(--v3-gray)는 P01-02-18 v3 와 같은 순수 흑백 레거시 경로다
+    (컬러 보존·상단 내용 보호 없음).
 
     게이트 지표는 호출자가 원본(arr/gray0) 기준으로 이미 계산해 metrics에 넣었다.
     반환: (out_img RGB, info dict).
@@ -549,26 +659,61 @@ def _v3_clean_scan(img, arr, gray0, radius, bbox, desk_mask, mode, metrics):
     metrics['ink_p50_before'] = ink_b['p50']
     metrics['white_frac_before'] = round(float((gray0 >= 250).mean()), 4)
 
-    # ① 책상/여백 마스킹 — bbox+20px 하드 보호선 밖에서만, 120px 상한 해제
+    chroma = None
+    if v3_color:
+        chroma = arr.max(axis=2) - arr.min(axis=2)
+
+    # ① 책상/여백 마스킹 — bbox+20px 하드 보호선 밖에서만, 120px 상한 해제.
+    #    상단은 내용 보호 마스크로 OCR 누락 제목·배지 절단을 막는다(P03-01).
     crop = {'top': 0, 'bottom': 0, 'left': 0, 'right': 0}
     desk_detail = None
+    top_protect = {'content_top': None, 'top_before': 0, 'top_after': 0}
     g1 = gray0
+    rgb1 = arr
+    mi = None
     if desk_mask and bbox is not None:
-        mi = detect_desk_mask(gray0, bbox)
+        mi = detect_desk_mask(gray0, bbox, chroma=chroma)
         g1 = apply_desk_mask(gray0, mi)
+        if v3_color:
+            rgb1 = _apply_desk_mask_rgb(arr, mi)
         crop = {side: int(mi[side]['mask_px'])
                 for side in ('top', 'bottom', 'left', 'right')}
         desk_detail = mi
+        tp = mi['top']
+        top_protect = {
+            'content_top': tp.get('content_top'),
+            'top_before': int(tp.get('mask_px_v3', tp['mask_px'])),
+            'top_after': int(tp['mask_px']),
+        }
+    metrics['top_protect'] = top_protect
 
     # ② 중립 그레이스케일 (g1이 이미 휘도 단일 채널) +
-    # ③ 큰 커널 조명 평탄화 + Otsu 잉크 보존 스트레치
-    g2, sinfo = _v3_flatten_and_stretch(g1)
+    # ③ 큰 커널 조명 평탄화 + Otsu 잉크 보존 스트레치 (조명 맵 1회 계산 재사용)
+    bg2 = _v3_estimate_bg(g1)
+    g2, sinfo = _v3_flatten_and_stretch(g1, bg=bg2)
     # ④ 약한 샤프닝
     u8 = np.clip(g2, 0, 255).astype(np.uint8)
     u8 = _v3_unsharp(u8)
-    gray_out = u8.astype(np.float32)
-    out_img = Image.fromarray(u8, mode='L').convert('RGB')
+    base = u8.astype(np.float32)
 
+    if v3_color:
+        # ⑤ RGB 컬러 보존(orig): 채도 14~32 smoothstep alpha 로 원본 RGB 전경 복원
+        ch1 = _zero_chroma_in_masks(chroma, mi) if mi is not None else chroma
+        alpha = _color_alpha(ch1)
+        out = (base[:, :, None] * (1.0 - alpha[:, :, None])
+               + rgb1 * alpha[:, :, None])
+        out_u8 = np.clip(out, 0.0, 255.0).astype(np.uint8)
+        out_img = Image.fromarray(out_u8, mode='RGB')
+        gray_out = _gray_of(out_u8.astype(np.float32))
+        ch_out = (out_u8.max(axis=2).astype(np.float32)
+                  - out_u8.min(axis=2).astype(np.float32))
+        metrics['vivid_ratio_after'] = round(
+            float((ch_out >= VIVID_CHROMA).mean()), 4)
+    else:
+        gray_out = base
+        out_img = Image.fromarray(u8, mode='L').convert('RGB')
+
+    metrics['v3_color'] = bool(v3_color)
     ink_a = _v3_ink_stats(gray_out, bbox)
     metrics['ink_p1_after'] = ink_a['p1']
     metrics['ink_p50_after'] = ink_a['p50']
@@ -581,10 +726,11 @@ def _v3_clean_scan(img, arr, gray0, radius, bbox, desk_mask, mode, metrics):
     if desk_detail is not None:
         metrics['desk_detail'] = desk_detail
     metrics['stretch'] = sinfo
-    return out_img, {'mode': mode, 'action': 'v3_clean', 'metrics': metrics}
+    return out_img, {'mode': mode, 'action': 'v3_clean',
+                     'v3_color': bool(v3_color), 'metrics': metrics}
 
 
-def enhance_paper(img, mode='auto', bbox=None, desk_mask=True):
+def enhance_paper(img, mode='auto', bbox=None, desk_mask=True, v3_color=True):
     """흰종이 보정 — auto는 3중 게이트 후 v3 클린 스캔, strong은 강보정.
 
     인자:
@@ -598,6 +744,8 @@ def enhance_paper(img, mode='auto', bbox=None, desk_mask=True):
                   BBox+20px 하드 보호선·잉크 지표 측정 범위. None이면 책상 마스킹 생략.
       desk_mask : v3_clean ① 책상/여백 마스킹 적용 여부 (postprocess_page_image가
                   --trim-shadow auto일 때 True로 전달).
+      v3_color  : P03-01 — v3_clean 통과 면의 RGB 컬러 보존(orig, chroma 14~32
+                  smoothstep alpha) 기본 ON. False면 --v3-gray(순수 흑백) 레거시 경로.
 
     반환: (out_img, info)
       out_img : PIL.Image (off·스킵이면 입력과 동일 객체)
@@ -607,7 +755,8 @@ def enhance_paper(img, mode='auto', bbox=None, desk_mask=True):
                 metrics: 게이트 지표(color_ratio·vivid_ratio·dark_ratio·dark60·
                   bright_ratio·bg_med·illum_spread) + bg_med_before/after·
                   ink_p1_before/after·ink_p50_before/after·white_frac_before/after·
-                  crop_px + (v3_clean·strong) 'before'/'after' 밝기 백분위.
+                  crop_px + (v3_clean) v3_color·top_protect·vivid_ratio_after
+                  + (v3_clean·strong) 'before'/'after' 밝기 백분위.
                   스킵이면 'before'/'after' 없음 (기존 호환).
     """
     if mode not in ENHANCE_MODES:
@@ -629,7 +778,7 @@ def enhance_paper(img, mode='auto', bbox=None, desk_mask=True):
             _skip_metrics(metrics, gray, bbox)
             return img, {'mode': mode, 'action': action, 'metrics': metrics}
         return _v3_clean_scan(img, arr, gray, radius, bbox, desk_mask,
-                              mode, metrics)
+                              mode, metrics, v3_color=v3_color)
     action = 'applied'  # strong
 
     # strong: before = 원본(divide 전) 휘도 + 원본 배경 조명맵 중앙값
@@ -844,15 +993,17 @@ def _skip_trim_info(trim_mode, bounds, size):
             'ref_lum': None}
 
 
-def postprocess_page_image(pil, bounds, enhance='off', trim='off'):
+def postprocess_page_image(pil, bounds, enhance='off', trim='off', v3_color=True):
     """면 이미지 후처리 공용 파이프라인.
 
-    enhance='auto' (P01-02-18 v3):
+    enhance='auto' (P01-02-18 v3 · P03-01 v3_color):
       게이트 판정은 항상 원본 휘도/채도에서 1회 수행한다 (마스킹 전 원본 지표).
         · skip_uniform / skip_dark_or_photo / skip_color → 원본 보존(마스킹 없음)
         · v3_clean → ① 책상/여백 마스킹(trim='auto'일 때; bbox+20px 보호선,
-          120px 상한 해제) → ② 중립 그레이 → ③ 조명 평탄화·Otsu 잉크 보존
-          스트레치 → ④ 약한 샤프닝
+          120px 상한 해제, 상단 내용 보호 마스크) → ② 중립 그레이 →
+          ③ 조명 평탄화·Otsu 잉크 보존 스트레치 → ④ 약한 샤프닝 →
+          ⑤ v3_color면 채도 14~32 컬러 전경만 원본 RGB 복원·상단 내용 보호 마스크
+          (v3_color=False는 P01-02-18 흑백 레거시)
       tinfo는 v3 ① 책상 마스킹 결과(crop px)를 그대로 담아 보고서 통계와 호환된다.
 
     enhance='off'|'strong' (P01-02-17 v2 레거시):
@@ -865,6 +1016,8 @@ def postprocess_page_image(pil, bounds, enhance='off', trim='off'):
       enhance : 'off'|'auto'|'strong' — enhance_paper 모드
       trim    : 'off'|'auto' — auto에서는 v3 책상 마스킹 스위치, 그 외는
                 mask_border_shadow 모드
+      v3_color: P03-01 — True(기본)면 v3_clean 면의 RGB 컬러 보존(orig),
+                False면 --v3-gray(순수 흑백) 경로.
 
     반환: (out_img, einfo, tinfo)
       einfo/tinfo: 각 함수의 info dict (off면 해당 모드 off info).
@@ -881,7 +1034,8 @@ def postprocess_page_image(pil, bounds, enhance='off', trim='off'):
              'protected': None, 'ref_lum': None}
     if enhance == 'auto':
         pil, einfo = enhance_paper(pil, 'auto', bbox=bounds,
-                                   desk_mask=(trim == 'auto'))
+                                   desk_mask=(trim == 'auto'),
+                                   v3_color=v3_color)
         if einfo['action'] == 'v3_clean':
             crop = einfo['metrics'].get('crop_px',
                                         {'top': 0, 'bottom': 0, 'left': 0,
