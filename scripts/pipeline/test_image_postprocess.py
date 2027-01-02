@@ -15,9 +15,14 @@ r"""image_postprocess 단위 테스트 (P01-02-16 · 이슈 #41 + P01-02-17 v2).
   ⑤ v2: 크기 표준화 — compute_canvas_size / normalize_to_canvas /
      transform_bbox (BBox 좌표 오차 0) / --normalize-size 파싱 /
      build_pdf(normalize_size='max') 통합
+  ⑥ P01-02-18 v3: 3중 결정론적 자동 게이트(skip_uniform /
+     skip_dark_or_photo / skip_color(vivid_ratio) → v3_clean) · 책상 마스킹
+     bbox+20px 보호선·120px 상한 해제 · 중립 그레이·조명 평탄화+스트레치·
+     샤픈 · 좌표 정합 · 보고서 게이트 기록
 
 실제 req_image/로모/GPU는 건드리지 않는다 (임시 폴더 + 합성 이미지 전용).
 """
+import json
 import os
 import shutil
 import sys
@@ -42,14 +47,15 @@ import nightly_batch as nb  # noqa: E402
 def _yellowed_photo_page(w=400, h=560):
     """오래된 누런 촬영본 합성: 누런 배경 + 조명 그라데이션 + 어두운 텍스트 줄.
 
-    실제 누런 종이 특성: 채도는 낮(chroma ~22, skip_color 임계 30 미만)하되
-    배경 휘도가 낮고(중앙값 ~200) 조명 그라데이션이 큼 → auto 보정 대상.
+    실제 누런 종이 특성: 채도는 낮(chroma ~22, vivid 임계 60 미만)하고
+    배경 중앙값 ~171(>= skip_dark_or_photo 하한 160)에 조명 그라데이션이 큼
+    → auto 게이트를 통과해 v3_clean 대상.
     """
     y, x = np.mgrid[0:h, 0:w].astype(np.float32)
     # 누런 종이 (R>G>B, 저채도) + 좌상단 밝고 우하단 어두운 조명 그라데이션
-    base_r = 214 - 34 * (x / w) - 22 * (y / h)
-    base_g = 206 - 32 * (x / w) - 20 * (y / h)
-    base_b = 192 - 28 * (x / w) - 16 * (y / h)
+    base_r = 228 - 34 * (x / w) - 22 * (y / h)
+    base_g = 220 - 32 * (x / w) - 20 * (y / h)
+    base_b = 206 - 28 * (x / w) - 16 * (y / h)
     arr = np.stack([base_r, base_g, base_b], axis=2)
     # 텍스트 줄 (어두한 회색 가로 줄)
     rng = np.random.default_rng(42)
@@ -61,13 +67,16 @@ def _yellowed_photo_page(w=400, h=560):
 
 
 def _color_cover_page(w=400, h=560):
-    """표지·전면 컬러 사진 합성: 채도 높은 컬러 블록 다수."""
-    arr = np.zeros((h, w, 3), dtype=np.float32)
-    arr[:, :, 0] = np.linspace(200, 40, w)[None, :]   # 적계: 가로 그라데이션
-    arr[:, :, 1] = np.linspace(30, 180, h)[:, None]   # 청계: 세로 그라데이션
-    arr[:, :, 2] = 160
-    # 흰 여백은 최소한으로 (컬러 비율 높임)
-    arr[:20, :, :] = 250
+    """표지·진한 컬러 사진 합성: 밝은 종이 위에 채도 높은(vivid) 컬러 블록.
+
+    vivid_ratio(chroma>=60) ~66% → skip_color. 어두운 화소가 거의 없어
+    skip_dark_or_photo를 피하고 skip_color 게이트로 간다.
+    """
+    arr = np.full((h, w, 3), 248.0, dtype=np.float32)
+    arr[40:240, 30:370, :] = (240, 210, 40)    # 노랑
+    arr[260:420, 30:200, :] = (40, 200, 220)   # 청록
+    arr[260:420, 210:370, :] = (245, 130, 30)  # 주황
+    arr[440:520, 30:370, :] = (230, 60, 170)   # 자홍
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode='RGB')
 
 
@@ -218,7 +227,7 @@ class TestEnhancePaper(unittest.TestCase):
         img = _yellowed_photo_page()
         before = np.asarray(img.convert('L'), dtype=np.float32)
         out, info = enhance_paper(img, mode='auto')
-        self.assertEqual(info['action'], 'applied')
+        self.assertEqual(info['action'], 'v3_clean')
         after = np.asarray(out.convert('L'), dtype=np.float32)
         # 배경(상단 15%) 중앙값이 보정 후 상승 (누런 배경 → 흰 배경 수렴)
         bg_before = float(np.median(before[:int(before.shape[0] * 0.15), :]))
@@ -406,7 +415,7 @@ class TestEnhancePaperV2(unittest.TestCase):
         img = _yellowed_photo_page()
         before = np.asarray(img.convert('L'), dtype=np.float32)
         out, info = enhance_paper(img, mode='auto')
-        self.assertEqual(info['action'], 'applied')
+        self.assertEqual(info['action'], 'v3_clean')
         after = np.asarray(out.convert('L'), dtype=np.float32)
         h = before.shape[0]
         bg_before = float(np.median(before[:int(h * 0.15), :]))
@@ -424,7 +433,7 @@ class TestEnhancePaperV2(unittest.TestCase):
         """텍스트 대비 유지: 본문 행이 후에도 어둡게 (배경-텍스트 격차)."""
         img = _yellowed_photo_page()
         out, info = enhance_paper(img, mode='auto')
-        self.assertEqual(info['action'], 'applied')
+        self.assertEqual(info['action'], 'v3_clean')
         after = np.asarray(out.convert('L'), dtype=np.float32)
         # 텍스트 행 (row 40~46, col 30~200): 배경 255 vs 텍스트 < 160
         text_med = float(np.median(after[40:46, 30:200]))
@@ -550,7 +559,7 @@ class TestStretchInkPreservation01(unittest.TestCase):
         img = _text_page(w=600, h=900, row_h=6, gap=100, ink_val=30,
                          bg_base=200, seed=123)
         lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img)
-        self.assertEqual(info['action'], 'applied')
+        self.assertEqual(info['action'], 'v3_clean')
         ink_frac = float(ink_mask.mean())
         self.assertGreaterEqual(ink_frac, 0.02)   # ~4% (허용 범위 2~6%)
         self.assertLessEqual(ink_frac, 0.06)
@@ -574,7 +583,7 @@ class TestStretchInkPreservation01(unittest.TestCase):
         img = _text_page(w=600, h=900, row_h=7, gap=120, ink_val=30,
                          bg_base=200, seed=7, yellowed=True)
         lum_v2, lum_v1, ink_mask, info = self._auto_and_v1(img)
-        self.assertEqual(info['action'], 'applied')
+        self.assertEqual(info['action'], 'v3_clean')
         v1_p1, v1_mean = _ink_stats(lum_v1, ink_mask)
         v2_p1, v2_mean = _ink_stats(lum_v2, ink_mask)
         # (a) 잉크 보존
@@ -619,7 +628,7 @@ class TestPostprocessOrderV2(unittest.TestCase):
             img, (60, 120, 340, 440), enhance='auto', trim='auto')
         self.assertEqual(tinfo['action'], 'applied')
         self.assertGreaterEqual(tinfo['sides']['top'], 3)
-        self.assertEqual(einfo['action'], 'applied')
+        self.assertEqual(einfo['action'], 'v3_clean')
         arr = np.asarray(out.convert('L'), dtype=np.float32)
         # 검출된 그림자 밴드는 enhance 후에도 흰색(≥250) 유지
         top = tinfo['sides']['top']
@@ -972,6 +981,288 @@ class TestNormalizeSizeCliV2(unittest.TestCase):
         # 페이지 크기 == 캔버스
         self.assertEqual(captured[0]['W'], 200)
         self.assertEqual(captured[0]['H'], 300)
+
+
+def _dark_inverted_box_page(w=500, h=700):
+    """어두운 반전 박스 + 흰 글씨 (48·472 유형): skip_dark_or_photo 대상."""
+    arr = np.full((h, w, 3), 40.0, dtype=np.float32)
+    for row in range(80, h - 80, 40):
+        arr[row:row + 12, 60:w - 60, :] = 235.0
+    return Image.fromarray(arr.astype(np.uint8), mode='RGB')
+
+
+def _pale_tinted_body_page(w=420, h=600):
+    """옅은 색조 낀 본문 (607 유형): color_ratio 높지만 vivid_ratio<0.05 → v3_clean."""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    r = 236 - 26 * (x / w) - 18 * (y / h)
+    g = 226 - 24 * (x / w) - 16 * (y / h)
+    b = 196 - 20 * (x / w) - 14 * (y / h)
+    arr = np.stack([r, g, b], axis=2)
+    for row in range(50, h - 50, 28):
+        arr[row:row + 6, 40:w - 40, :] = 70.0  # 잉크 70 (>=60 — dark60 아님)
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode='RGB')
+
+
+def _desk_border_page(w=700, h=900):
+    """책상 여백(밝은 회색 띠) + 종이 + 텍스트: 120px 넘는 마스킹 검증용.
+
+    종이 [180:520]x[160:740], bbox=(240,220,460,680) → 좌우 여백 240px,
+    상하 220px. 책상 휘도 ~180 (>=120, bg_med>=160 유지) → v3_clean 통과.
+    반환: (PIL.Image, bbox).
+    """
+    rng = np.random.default_rng(5)
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    arr = np.stack([178 + 6 * (x / w), 178 + 4 * (y / h),
+                    174 + 3 * (x / w)], axis=2).astype(np.float32)
+    x0, x1, y0, y1 = 180, 520, 160, 740
+    pr = 242 - 16 * ((x - x0) / (x1 - x0)) - 10 * ((y - y0) / (y1 - y0))
+    pg = 240 - 15 * ((x - x0) / (x1 - x0)) - 9 * ((y - y0) / (y1 - y0))
+    pb = 234 - 14 * ((x - x0) / (x1 - x0)) - 8 * ((y - y0) / (y1 - y0))
+    paper = np.stack([pr, pg, pb], axis=2)
+    arr[y0:y1, x0:x1, :] = paper[y0:y1, x0:x1, :]
+    arr += rng.normal(0, 2.0, arr.shape)
+    for row in range(220, 680, 24):
+        arr[row:row + 8, 240:460, :] = 40.0
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8),
+                           mode='RGB'), (240, 220, 460, 680)
+
+
+class TestV3GatesAndCleanScan(unittest.TestCase):
+    """⑥ P01-02-18 v3: 3중 게이트 · v3 클린 스캔 · 책상 마스킹 · 보고서."""
+
+    def test_gate_skip_uniform_pure_white(self):
+        """순백 균일 이미지: skip_uniform — 같은 객체 반환(무변경)."""
+        img = Image.new('RGB', (300, 420), (252, 252, 252))
+        out, info = enhance_paper(img, mode='auto')
+        self.assertEqual(info['action'], 'skip_uniform')
+        self.assertIs(out, img)
+        self.assertNotIn('after', info['metrics'])
+        # 스킵 전/후 지표는 동일값으로 채운다 (보고서 전/후 표)
+        m = info['metrics']
+        self.assertEqual(m['bg_med_before'], m['bg_med_after'])
+        self.assertEqual(m['ink_p1_before'], m['ink_p1_after'])
+        self.assertEqual(m['crop_px'],
+                         {'top': 0, 'bottom': 0, 'left': 0, 'right': 0})
+
+    def test_gate_skip_dark_or_photo_dark_box(self):
+        """어두운 박스 + 흰 글씨: skip_dark_or_photo — 무변경 스킵."""
+        img = _dark_inverted_box_page()
+        out, info = enhance_paper(img, mode='auto')
+        self.assertEqual(info['action'], 'skip_dark_or_photo')
+        self.assertIs(out, img)
+        m = info['metrics']
+        self.assertGreaterEqual(m['dark_ratio'], 0.25)
+        self.assertNotIn('after', m)
+        # 보존 확인: 흰 글씨·어두운 박스가 그대로 (skip은 톤 변형 없음)
+        self.assertEqual(out, img)
+
+    def test_gate_skip_dark_or_photo_by_bg_med(self):
+        """bg_med<160 단독 조건: 중간 어두운 회색 면도 skip_dark_or_photo."""
+        arr = np.full((400, 560, 3), 140.0, dtype=np.float32)
+        arr[80:320:40, 60:500, :] = 225.0
+        img = Image.fromarray(arr.astype(np.uint8), mode='RGB')
+        out, info = enhance_paper(img, mode='auto')
+        self.assertEqual(info['action'], 'skip_dark_or_photo')
+        self.assertIs(out, img)
+        self.assertLess(info['metrics']['bg_med'], 160.0)
+        self.assertLess(info['metrics']['dark_ratio'], 0.25)
+
+    def test_gate_skip_color_vivid(self):
+        """진한 컬러(vivid_ratio>=0.05): skip_color — 무변경 스킵."""
+        img = _color_cover_page()
+        out, info = enhance_paper(img, mode='auto')
+        self.assertEqual(info['action'], 'skip_color')
+        self.assertIs(out, img)
+        self.assertGreaterEqual(info['metrics']['vivid_ratio'], 0.05)
+
+    def test_gate_pale_tint_body_passes_v3_clean(self):
+        """옅은 색조 본문: color_ratio>=0.12여도 vivid_ratio<0.05 → v3_clean 통과."""
+        img = _pale_tinted_body_page()
+        out, info = enhance_paper(img, mode='auto')
+        self.assertEqual(info['action'], 'v3_clean')
+        self.assertNotEqual(out, img)
+        m = info['metrics']
+        self.assertGreaterEqual(m['color_ratio'], 0.12)   # 구 color_ratio 게이트였으면 스킵
+        self.assertLess(m['vivid_ratio'], 0.05)
+        self.assertLess(m['dark_ratio'], 0.25)
+        self.assertGreaterEqual(m['bg_med'], 160.0)
+        # ② 중립 그레이스케일 — RGB 채널이 같은 회색
+        arr = np.asarray(out)
+        self.assertTrue((arr[..., 0] == arr[..., 1]).all())
+        self.assertTrue((arr[..., 1] == arr[..., 2]).all())
+        # 잉크 진해짐 · 크기 불변
+        self.assertLessEqual(m['ink_p1_after'], m['ink_p1_before'] + 1.0)
+        self.assertEqual(out.size, img.size)
+        self.assertEqual(m['crop_px'],
+                         {'top': 0, 'bottom': 0, 'left': 0, 'right': 0})
+
+    def test_gate_order_and_thresholds(self):
+        """게이트 순서 고정(skip_uniform → dark → color → v3_clean) + 경계값."""
+        f = ip._auto_enhance_action
+        base = {'bg_med': 200.0, 'illum_spread': 30.0, 'bright_ratio': 0.1,
+                'dark_ratio': 0.05, 'dark60': 0.01, 'vivid_ratio': 0.0}
+        self.assertEqual(f(dict(base)), 'v3_clean')
+        # ① 균일 스킵이 최우선 — 진한 컬러·어두움 지표가 있어도 균일이면 skip_uniform
+        u = dict(base, bg_med=240.0, illum_spread=8.0,
+                 vivid_ratio=0.2, dark_ratio=0.9)
+        self.assertEqual(f(u), 'skip_uniform')
+        ub = dict(base, bright_ratio=0.60, illum_spread=12.0)
+        self.assertEqual(f(ub), 'skip_uniform')
+        # ② dark가 color보다 먼저
+        d = dict(base, dark_ratio=0.25, vivid_ratio=0.2)
+        self.assertEqual(f(d), 'skip_dark_or_photo')
+        self.assertEqual(f(dict(base, dark60=0.10)), 'skip_dark_or_photo')
+        self.assertEqual(f(dict(base, bg_med=159.9)), 'skip_dark_or_photo')
+        # ③ vivid_ratio 경계 0.05
+        self.assertEqual(f(dict(base, vivid_ratio=0.05)), 'skip_color')
+        self.assertEqual(f(dict(base, vivid_ratio=0.049)), 'v3_clean')
+
+    def test_desk_mask_lifts_120px_limit(self):
+        """책상 여백 240px: 120px 상한 없이 마스킹 + 전/후 지표 기록."""
+        img, bbox = _desk_border_page()
+        gray = ip._gray_of(ip._as_rgb_array(img))
+        mi = ip.detect_desk_mask(gray, bbox)
+        for side in ('top', 'bottom', 'left', 'right'):
+            self.assertGreater(mi[side]['mask_px'], 120, side)
+        out, info = enhance_paper(img, mode='auto', bbox=bbox, desk_mask=True)
+        self.assertEqual(info['action'], 'v3_clean')
+        m = info['metrics']
+        crop = m['crop_px']
+        for side in ('top', 'bottom', 'left', 'right'):
+            self.assertEqual(crop[side], mi[side]['mask_px'])
+        # 책상 마스킹 → 흰 종이 · 글자 진해짐
+        self.assertGreaterEqual(m['bg_med_after'], 240.0)
+        self.assertLessEqual(m['ink_p1_after'], m['ink_p1_before'] + 1.0)
+        self.assertEqual(out.size, img.size)  # 크롭 없음 — 좌표계 불변
+
+    def test_desk_mask_protects_bbox_plus_20px(self):
+        """책상 마스킹은 BBox+20px 하드 보호선 안쪽을 절대 변경하지 않는다."""
+        img, bbox = _desk_border_page()
+        gray = ip._gray_of(ip._as_rgb_array(img))
+        mi = ip.detect_desk_mask(gray, bbox)
+        masked = ip.apply_desk_mask(gray, mi)
+        h, w = gray.shape
+        x0, y0, x1, y1 = bbox
+        px0, py0 = max(0, x0 - SAFE_MARGIN_PX), max(0, y0 - SAFE_MARGIN_PX)
+        px1, py1 = min(w, x1 + SAFE_MARGIN_PX), min(h, y1 + SAFE_MARGIN_PX)
+        # 보호선 안쪽 화소는 원본과 완전 동일
+        np.testing.assert_array_equal(masked[py0:py1, px0:px1],
+                                      gray[py0:py1, px0:px1])
+        # 마스킹된 바깥 띠는 255(흰색)
+        self.assertTrue((masked[:mi['top']['mask_px'], :] == 255.0).all())
+        # 마스킹 깊이는 보호선을 침범하지 않는다 (margin - (20+1) 이하)
+        self.assertLessEqual(mi['top']['mask_px'], y0 - SAFE_MARGIN_PX - 1)
+        self.assertLessEqual(mi['left']['mask_px'], x0 - SAFE_MARGIN_PX - 1)
+
+    def test_desk_mask_noop_when_bbox_near_edge(self):
+        """bbox가 가장자리 가까우면(margin<=20) 책상 마스킹 없음 — 보호선 불침범."""
+        img, _bbox = _desk_border_page()
+        gray = ip._gray_of(ip._as_rgb_array(img))
+        near = (10, 10, 200, 300)  # 좌·상 margin 10 <= 20
+        mi = ip.detect_desk_mask(gray, near)
+        self.assertEqual(mi['top']['mask_px'], 0)
+        self.assertEqual(mi['left']['mask_px'], 0)
+        masked = ip.apply_desk_mask(gray, mi)
+        np.testing.assert_array_equal(masked, gray)
+
+    def test_desk_mask_skipped_without_bbox(self):
+        """bbox=None이면 책상 마스킹 생략(안전) — crop 0, 나머지 v3는 적용."""
+        img, _bbox = _desk_border_page()
+        out, info = enhance_paper(img, mode='auto', bbox=None, desk_mask=True)
+        self.assertEqual(info['action'], 'v3_clean')
+        self.assertEqual(info['metrics']['crop_px'],
+                         {'top': 0, 'bottom': 0, 'left': 0, 'right': 0})
+        self.assertNotIn('desk_detail', info['metrics'])
+        self.assertEqual(out.size, img.size)
+
+    def test_postprocess_v3_crop_and_coordinate_invariance(self):
+        """postprocess auto+trim: v3_clean → tinfo crop 기록 · 크기 불변(좌표 정합)."""
+        img, bbox = _desk_border_page()
+        out, einfo, tinfo = postprocess_page_image(
+            img, bbox, enhance='auto', trim='auto')
+        self.assertEqual(einfo['action'], 'v3_clean')
+        self.assertEqual(tinfo['action'], 'applied')
+        self.assertEqual(tinfo['sides'], einfo['metrics']['crop_px'])
+        # BBox+20px 보호선 좌표 기록
+        self.assertEqual(tinfo['protected'], (220, 200, 480, 700))
+        self.assertEqual(out.size, img.size)
+        # 캔버스 정규화 + transform_bbox 경로에서도 좌표 상대 위치 보존
+        canvas, scale, pad_x, pad_y = normalize_to_canvas(out, 900, 1100)
+        self.assertEqual(canvas.size, (900, 1100))
+        b = {'x': 240.0, 'y': 220.0, 'width': 220.0, 'height': 460.0}
+        tb = transform_bbox(b, scale, pad_x, pad_y)
+        self.assertAlmostEqual(tb['x'], pad_x + 240.0 * scale, delta=1e-9)
+        self.assertAlmostEqual(tb['y'], pad_y + 220.0 * scale, delta=1e-9)
+
+    def test_postprocess_skip_page_preserved(self):
+        """스킵 판정 면은 postprocess에서도 원본 보존 — trim 마스킹도 없다."""
+        img = _dark_inverted_box_page()
+        out, einfo, tinfo = postprocess_page_image(
+            img, (60, 80, 440, 620), enhance='auto', trim='auto')
+        self.assertEqual(einfo['action'], 'skip_dark_or_photo')
+        self.assertIs(out, img)
+        self.assertEqual(tinfo['action'], 'no_shadow')
+        self.assertEqual(tinfo['sides'],
+                         {'top': 0, 'bottom': 0, 'left': 0, 'right': 0})
+
+    def test_v3_strong_mode_unchanged_legacy(self):
+        """strong은 기존 강보정 유지(action='applied', 자동 판정 없음)."""
+        img = _pale_tinted_body_page()
+        out, info = enhance_paper(img, mode='strong')
+        self.assertEqual(info['action'], 'applied')
+        self.assertIsNot(out, img)
+        self.assertEqual(out.size, img.size)
+
+    def test_gate_summary_and_report_md(self):
+        """_gate_pages_summary·_write_analysis_report: 4사유 수치·면별 상세 기록."""
+        _, i_v3 = enhance_paper(_pale_tinted_body_page(), mode='auto')
+        _, i_skip = enhance_paper(_dark_inverted_box_page(), mode='auto')
+        img, bbox = _desk_border_page()
+        _, i_desk = enhance_paper(img, mode='auto', bbox=bbox,
+                                  desk_mask=True)
+        em = {'1': i_desk, '2': i_v3, '3': i_skip}
+        gate = nb._gate_pages_summary(em)
+        self.assertEqual(gate['counts'],
+                         {'v3_clean': 2, 'skip_dark_or_photo': 1})
+        p1 = gate['pages']['1']
+        self.assertEqual(p1['reason'], 'v3_clean')
+        for k in ('bg_med_before', 'bg_med_after', 'ink_p1_before',
+                  'ink_p1_after', 'crop_px'):
+            self.assertIn(k, p1)
+        self.assertGreater(p1['crop_px']['top'], 120)
+        self.assertEqual(gate['pages']['3']['reason'], 'skip_dark_or_photo')
+        self.assertEqual(gate['pages']['3']['bg_med_before'],
+                         gate['pages']['3']['bg_med_after'])
+        td = tempfile.mkdtemp(prefix='p010218_report_')
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        report = {
+            'book': 'TESTBOOK', 'mode': 'analysis',
+            'build_ver': 'rebuild-v3-p010218', 'generated': '2027-01-02',
+            'pages': 3, 'all_pass': True,
+            'timing': {}, 'size': {},
+            'enhance': {'v3_clean': 2, 'skip_uniform': 0,
+                        'skip_dark_or_photo': 1, 'skip_color': 0,
+                        'applied': 0},
+            'gate': {**gate, 'thresholds':
+                     [f'{n}: {c}' for n, c in nb.GATE_THRESHOLDS]},
+            'brightness': nb._brightness_summary(em),
+            'trim': {'top_avg': 1.0, 'top_max': 2},
+            'size_normalize': {'mode': 'off'},
+            'skew': {'median': 0, 'p95': 0, 'max_abs': 0},
+            'no_bbox_fallback': [], 'white_pgs': [], 'runaway_pgs': [],
+        }
+        md_path, json_path = nb._write_analysis_report(td, report)
+        with open(md_path, encoding='utf-8') as f:
+            md = f.read()
+        self.assertIn('skip_dark_or_photo', md)
+        self.assertIn('v3_clean', md)
+        self.assertIn('면별 게이트 상세', md)
+        self.assertIn('| 1 | v3_clean |', md)
+        self.assertIn('| 3 | skip_dark_or_photo |', md)
+        with open(json_path, encoding='utf-8') as f:
+            saved = json.load(f)
+        self.assertEqual(saved['gate']['pages']['1']['crop_px']['left'],
+                         gate['pages']['1']['crop_px']['left'])
 
 
 if __name__ == '__main__':
