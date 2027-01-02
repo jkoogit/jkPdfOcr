@@ -5,7 +5,7 @@
 #36: build_pdf() BBox 캐시 이상 면 — 이미지 전용 폴백 + 50% 초과 시 RuntimeError
 #38: stop_lomo() kill_order — 배치 자기 PID(os.getpid()) 절대 제외
 """
-import sys, os, tempfile, unittest
+import sys, os, re, io, time, contextlib, datetime, tempfile, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -228,6 +228,43 @@ class Test38StopLomoSelfProtect(unittest.TestCase):
         self.assertNotIn(100, killed)
         self.assertIn(300, killed)
         self.assertIn(350, killed)
+
+
+class Test60LogAbsoluteTime(unittest.TestCase):
+    """#60: log() 출력에 절대 시각(YYYY-MM-DD HH:MM:SS.sss) + 경과 초 병기."""
+
+    _LOG_RE = re.compile(
+        r'^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \| *\d+\.\ds\] (.*)\n$')
+
+    def test_format_absolute_time_and_elapsed(self):
+        before = datetime.datetime.now() - datetime.timedelta(seconds=2)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            nb.log('면 602: 28줄 mapped=28 fallback=0 ratio=0.968')
+        out = buf.getvalue()
+        m = self._LOG_RE.match(out)
+        self.assertIsNotNone(m, out)
+        self.assertEqual(m.group(1), '면 602: 28줄 mapped=28 fallback=0 ratio=0.968')
+        stamp = out[1:24]  # 'YYYY-MM-DD HH:MM:SS.sss'
+        got = datetime.datetime.strptime(stamp, '%Y-%m-%d %H:%M:%S.%f')
+        after = datetime.datetime.now() + datetime.timedelta(seconds=2)
+        self.assertGreaterEqual(got, before.replace(microsecond=0))
+        self.assertLessEqual(got, after)
+
+    def test_elapsed_field_keeps_7_1f_and_flush(self):
+        orig = nb.T0
+        try:
+            nb.T0 = time.time() - 12.345
+            with mock.patch('builtins.print') as mp:
+                nb.log('hello')
+            args, kwargs = mp.call_args
+            self.assertEqual(len(args), 1)
+            self.assertTrue(kwargs.get('flush'))
+            line = args[0]
+            self.assertIsNotNone(self._LOG_RE.match(line + '\n'), line)
+            self.assertRegex(line, r'\| +12\.\ds\] hello$')
+        finally:
+            nb.T0 = orig
 
 
 if __name__ == '__main__':
