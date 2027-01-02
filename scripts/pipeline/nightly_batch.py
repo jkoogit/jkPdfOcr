@@ -351,20 +351,25 @@ def load_pepper_text(pepper_dir, pg):
 
 def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
                       post_stats=None, canvas_wh=None, size_page=None):
-    """면 이미지 후처리: mask_border_shadow(그림자) → enhance_paper(흰종이 보정).
+    """면 이미지 후처리 — auto는 3중 게이트+v3 클린 스캔, 그 외 trim → enhance.
 
     반환: reportlab drawImage 용 드로어블.
       - 후처리/정규화 모두 off: 원본 경로 str (기존 동작 보존 — P01-02-16 호환)
       - 그 외: PIL.Image (canvas_wh 주어지면 캔버스 크기 — P01-02-17 v2)
         → build_pdf에서 JPEG(q85) 재인코딩 후 ImageReader 래핑.
 
-    P01-02-17 v2 순서 수정: trim → enhance. 원본 휘도에서 그림자/검은 띠를
-    먼저 검출·#FFFFFF 마스킹한 뒤 enhance_paper를 적용한다 (조명 평탄화로
-    그림자가 옅어지기 전에 검출 — 1차 프로토타입 enhance → trim 버그 수정).
+    P01-02-17 v2 순서 수정: enhance='off'|'strong'에서는 trim → enhance
+    (원본 휘도에서 mask_border_shadow 먼저 검출·마스킹 후 enhance_paper).
     공용 파이프라인은 image_postprocess.postprocess_page_image()가 담당.
+
+    P01-02-18 v3: enhance='auto'에서는 postprocess_page_image가 원본 지표로
+    게이트(skip_uniform → skip_dark_or_photo → skip_color → v3_clean)를 1회
+    판정하고, v3_clean 면만 책상 마스킹(trim='auto'일 때) + 조명 평탄화·
+    스트레치·샤프닝을 적용한다. 스킵 면은 원본 보존(마스킹 없음).
     trim 은 _bbox_cache.json 텍스트 외곽을 이미지 픽스 좌표로 스케일해
-    BBox+20px 하드 보호선을 보장. post_stats 키 형식(enhance/enhance_metrics/
-    trim/shadow_sides/trim_detail)은 P01-02-16과 동일하게 유지.
+    BBox+20px 하드 보호선을 보장한다 (auto에서는 잉크 지표 범위로도 쓰임).
+    post_stats 키 형식(enhance/enhance_metrics/trim/shadow_sides/trim_detail)은
+    P01-02-16과 동일하게 유지.
 
     P01-02-17 v2 크기 표준화: canvas_wh (max_w, max_h)가 주어지면 후처리
     결과에 normalize_to_canvas(비율 유지 확대 + 흰 캔버스 중앙 배치)를
@@ -377,7 +382,7 @@ def _postprocess_page(img_path, pg, cache, enhance_mode, trim_mode,
     from PIL import Image as _PILImage
     pil = _PILImage.open(img_path)
     bounds = None
-    if trim_mode != 'off':
+    if trim_mode != 'off' or enhance_mode == 'auto':
         ext = cache.get(str(pg))
         if (ext and ext.get('lines') and ext.get('width')
                 and ext.get('height')):
@@ -1367,6 +1372,47 @@ def _brightness_summary(enhance_metrics):
     }
 
 
+# P01-02-18: v3 3중 게이트 임계값 (보고서 기록용 — 실제 값은 image_postprocess)
+GATE_THRESHOLDS = (
+    ('① skip_uniform',
+     'bg_med >= 240 그리고 illum_spread <= 8, 또는 bright_ratio >= 0.60 그리고 illum_spread <= 12'),
+    ('② skip_dark_or_photo',
+     'dark_ratio(lum<120) >= 0.25 또는 dark60(lum<60) >= 0.10 또는 bg_med < 160'),
+    ('③ skip_color',
+     'vivid_ratio(chroma>=60) >= 0.05 — 색조 낀 본문은 통과(v3_clean)'),
+    ('④ v3_clean',
+     '위 스킵 아님 — 책상 마스킹 · 중립 그레이 · 조명 평탄화+Otsu 스트레치 · 약한 샤푸닝'),
+)
+
+
+def _gate_pages_summary(enhance_metrics):
+    """enhance_metrics → 면별 판정 사유와 전/후 지표 (P01-02-18).
+
+    반환: {'counts': {reason: n}, 'pages': {pg: {'reason', 'bg_med_before',
+    'bg_med_after', 'ink_p1_before', 'ink_p1_after', 'crop_px'}}}
+    """
+    pages = {}
+    counts = {}
+    for pg, info in (enhance_metrics or {}).items():
+        info = info or {}
+        action = info.get('action')
+        if not action:
+            continue
+        m = info.get('metrics') or {}
+        counts[action] = counts.get(action, 0) + 1
+        crop = m.get('crop_px') or {}
+        pages[str(pg)] = {
+            'reason': action,
+            'bg_med_before': m.get('bg_med_before', m.get('bg_med')),
+            'bg_med_after': m.get('bg_med_after', m.get('bg_med')),
+            'ink_p1_before': m.get('ink_p1_before'),
+            'ink_p1_after': m.get('ink_p1_after'),
+            'crop_px': {k: int(crop.get(k, 0))
+                        for k in ('top', 'bottom', 'left', 'right')},
+        }
+    return {'counts': counts, 'pages': pages}
+
+
 def _write_analysis_report(book_dir, report):
     """_analysis_report.md + _analysis_report.json 생성 (도서 폴더 안)."""
     md_path = os.path.join(book_dir, '_analysis_report.md')
@@ -1402,11 +1448,21 @@ def _write_analysis_report(book_dir, report):
                  f"({sz.get('after_bytes', 0):,} bytes)")
     lines.append(f"- 백업: `{os.path.basename(sz.get('backup', '') or '-')}`")
     lines.append('')
-    lines.append('## 3. 흰종이 보정 (enhance_paper)')
+    lines.append('## 3. 자동 게이트·v3 클린 스캔 (enhance_paper auto)')
     lines.append('')
-    lines.append(f"- 적용(applied): {enh.get('applied', 0)}면")
-    lines.append(f"- 스킵·표지/컬러 사진(skip_color): {enh.get('skip_color', 0)}면")
+    lines.append(f"- 적용·v3_clean: {enh.get('v3_clean', 0)}면")
     lines.append(f"- 스킵·균일 스캔(skip_uniform): {enh.get('skip_uniform', 0)}면")
+    lines.append(f"- 스킵·어두운/사진(skip_dark_or_photo): {enh.get('skip_dark_or_photo', 0)}면")
+    lines.append(f"- 스킵·진한 컬러(skip_color): {enh.get('skip_color', 0)}면")
+    if enh.get('applied', 0):
+        lines.append(f"- 강보정·레거시 strong(applied): {enh.get('applied', 0)}면")
+    lines.append('')
+    lines.append('### 게이트 임계값 (원본 휘도/채도 기준 · 판정 순서 고정)')
+    lines.append('')
+    lines.append('| 순서·판정 | 조건 |')
+    lines.append('| --- | --- |')
+    for name, cond in GATE_THRESHOLDS:
+        lines.append(f'| {name} | {cond} |')
     lines.append('')
     br = report.get('brightness')
     if br:
@@ -1418,7 +1474,29 @@ def _write_analysis_report(book_dir, report):
             lines.append(f"| {k} | {br.get('before', {}).get(k, 0)} "
                          f"| {br.get('after', {}).get(k, 0)} |")
         lines.append('')
-    lines.append('## 4. 동적 그림자 마스킹 (mask_border_shadow)')
+    gate = report.get('gate') or {}
+    gpages = gate.get('pages') or {}
+    if gpages:
+        lines.append('### 면별 게이트 상세 (전/후 bg_med·ink_p1·crop_px)')
+        lines.append('')
+        lines.append('| 면 | 판정 | bg_med 전 | bg_med 후 | ink_p1 전 | ink_p1 후 '
+                     '| crop 상/하/좌/우 |')
+        lines.append('| --- | --- | --- | --- | --- | --- | --- |')
+        for pg in sorted(gpages, key=lambda x: int(x)):
+            r = gpages[pg]
+            c = r.get('crop_px') or {}
+            crop = (f"{c.get('top', 0)}/{c.get('bottom', 0)}"
+                    f"/{c.get('left', 0)}/{c.get('right', 0)}")
+            lines.append(f"| {pg} | {r.get('reason', '')} "
+                         f"| {r.get('bg_med_before', '-')} "
+                         f"| {r.get('bg_med_after', '-')} "
+                         f"| {r.get('ink_p1_before', '-')} "
+                         f"| {r.get('ink_p1_after', '-')} | {crop} |")
+        lines.append('')
+    lines.append('## 4. 테두리 마스킹 (그림자·책상 여백 px)')
+    lines.append('')
+    lines.append('> auto에서는 v3_clean ① 책상/여백 마스킹(120px 상한 해제·BBox+20px 보호), '
+                 'strong·trim 단독은 mask_border_shadow.')
     lines.append('')
     lines.append('| 면 | 평균(px) | 최대(px) |')
     lines.append('| --- | --- | --- |')
@@ -1508,7 +1586,7 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
     extract_dir = os.path.join(book_dir, '_pages')
     out_pdf = os.path.join(book_dir, f'{book}_byImg.pdf')
     doc_id = vjson.get('doc_id', f'DOC-{book}-rebuild')
-    build_ver = 'rebuild-v2-p010217'
+    build_ver = 'rebuild-v3-p010218'
 
     t_total0 = time.time()
     page_imgs = None
@@ -1588,6 +1666,9 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
                 trim_summary[f'{side}_avg'] = (sum(vals) / len(vals)) if vals else 0.0
                 trim_summary[f'{side}_max'] = max(vals) if vals else 0
             enh_counts = (post_stats or {}).get('enhance', {})
+            if mode == 'analysis' and post_stats is not None:
+                post_stats['gate'] = _gate_pages_summary(
+                    post_stats.get('enhance_metrics'))
             t_total = time.time() - t_total0
             report = {
                 'book': book, 'mode': mode, 'build_ver': build_ver,
@@ -1613,10 +1694,15 @@ def rebuild_book(book_dir, enhance_mode='off', trim_mode='off',
                     'backup': backup,
                 },
                 'enhance': {
+                    'v3_clean': enh_counts.get('v3_clean', 0),
                     'applied': enh_counts.get('applied', 0),
-                    'skip_color': enh_counts.get('skip_color', 0),
                     'skip_uniform': enh_counts.get('skip_uniform', 0),
+                    'skip_dark_or_photo': enh_counts.get('skip_dark_or_photo', 0),
+                    'skip_color': enh_counts.get('skip_color', 0),
                 },
+                'gate': {**(post_stats or {}).get('gate', {}),
+                         'thresholds': [f'{n}: {c}'
+                                        for n, c in GATE_THRESHOLDS]},
                 'brightness': _brightness_summary(
                     (post_stats or {}).get('enhance_metrics')),
                 'trim': trim_summary,

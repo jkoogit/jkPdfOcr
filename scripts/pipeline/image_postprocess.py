@@ -1,13 +1,17 @@
 # -*- coding: utf-8 -*-
 r"""image_postprocess.py — 스캔 이미지 후처리 (P01-02-16 · 이슈 #41).
 
-순수 CPU 결정론적 로직 (Pillow + NumPy만 사용 — GPU/LLM 없음):
-  - enhance_paper()          : 흰종이 보정 — 배경 조명 맵 추정 → 원본 ÷ 배경지도 × 255
-                               + auto 순백화 레벨 스트레치 (P01-02-17 v2)
+순수 CPU 결정론적 로직 (Pillow + NumPy + OpenCV(cv2, v3 조명 맵 전용) — GPU/LLM 없음):
+  - enhance_paper()          : 흰종이 보정 — auto는 3중 결정론적 게이트(원본 휘도/채도
+                               기준) 후 통과 면만 v3 클린 스캔(P01-02-18):
+                               ① 책상/여백 마스킹(120px 제한 해제·BBox+20px 보호)
+                               ② 중립 그레이스케일 ③ 큰 커널 조명 평탄화 + Otsu 잉크
+                               보존 스트레치 ④ 약한 샤프닝. strong은 기존 강보정.
   - mask_border_shadow()     : 동적 그림자·검은 띠 마스킹 — BBox + 20px 하드 보호선,
                                #FFFFFF 흰색 마스킹 (크롭 없음 → BBox 좌표 오차 0%)
                                + 1px 조기 break 제거·밴드 완충 (P01-02-17 v2)
-  - postprocess_page_image() : trim → enhance 공용 순서 파이프라인 (P01-02-17 v2)
+  - postprocess_page_image() : auto는 게이트+v3 클린 스캔(원본 지표 1회 판정),
+                               off/strong은 기존 trim → enhance 순서 (P01-02-17 v2)
   - estimate_skew_deg()      : 면 기울기 측정 (분석 보고서 기록용 — 보정 미적용)
   - backup_with_old_version(): _old-YYMMDD.NO 리네임 백업 (덮어쓰기 방지)
   - compute_canvas_size()    : 크기 표준화 기준 캔버스 (P01-02-17 v2)
@@ -26,6 +30,11 @@ import time
 import numpy as np
 from PIL import Image, ImageFilter
 
+try:  # v3 조명 맵 전용 — 없으면 Pillow/NumPy 대체 경로 사용
+    import cv2
+except Exception:  # noqa: BLE001 — 선택 의존성
+    cv2 = None
+
 # ---------------------------------------------------------------------------
 # 모드 / 상수 (결정론적 임계값)
 # ---------------------------------------------------------------------------
@@ -34,7 +43,7 @@ TRIM_MODES = ('off', 'auto')
 NORMALIZE_SIZE_MODES = ('off', 'max')  # P01-02-17: 크기 표준화 (기본 off)
 
 # 흰종이 보정 auto 판정 임계값
-COLOR_RATIO_SKIP = 0.12     # 컬러 화소 비율 >= 12% → 표지·컬러 사진 면 스킵
+COLOR_RATIO_SKIP = 0.12     # (참고 지표 전용 — 판정에는 vivid_ratio 사용)
 BRIGHT_RATIO_SKIP = 0.60    # 밝은 배경 비율 >= 60% → 균일 스캔 후보
 BG_MED_SKIP = 240.0         # 배경 중앙값 >= 240 → 이미 균일한 최근 스캔본
 ILLUM_SPREAD_SKIP = 8.0     # 배경 p95-p5 <= 8 → 조명 균일
@@ -42,6 +51,34 @@ ILLUM_SPREAD_SKIP2 = 12.0   # 밝은 배경 비율 경로용 조명 균일 상�
 BG_FLOOR = 40.0             # 배경지도 하한 (나눗셈 폭주 방지)
 CHROMA_THRESHOLD = 30       # 컬러 화소 판정 (max(R,G,B)-min(R,G,B) >= 30)
 BRIGHT_LUM = 240            # 밝은 배경 화소 판정 (휘도 >= 240)
+
+# P01-02-18: 3중 결정론적 자동 게이트 (판정은 항상 원본 휘도/채도 기준)
+VIVID_CHROMA = 60           # 진한 컬러 화소 판정 (chroma = max-min >= 60)
+VIVID_RATIO_SKIP = 0.05     # vivid_ratio >= 5% → skip_color (진한 컬러 면만)
+DARK_LUM = 120              # 어두운 화소 판정 휘도
+DARK60_LUM = 60             # 매우 어두운 화소 판정 휘도
+DARK_RATIO_SKIP = 0.25      # dark_ratio(lum<120) >= 25% → skip_dark_or_photo
+DARK60_RATIO_SKIP = 0.10    # dark60(lum<60) >= 10% → skip_dark_or_photo
+BG_MED_DARK_SKIP = 160.0    # 배경 중앙값 < 160 → skip_dark_or_photo
+
+# P01-02-18: v3 클린 스캔 — ① 책상/여백 마스킹 (120px 제한 해제)
+DESK_SEARCH_START = 24      # 보호선 안쪽 이 거리부터 바깥쪽으로 경계 탐색
+DESK_EDGE_STEP = 5.0        # 경계 후보에서 창 평균 차이 최소값
+DESK_EDGE_WINDOW = 12       # 경계 전후 비교 창 폭
+DESK_EDGE_SUSTAIN = 10.0    # 바깥 플래토와 안쪽 종이의 지속 차이 최소값
+DESK_SMOOTH_WIN = 9         # 프로파일 이동평균 창
+DESK_BUFFER_PX = 3          # 경계에서 종이 쪽으로 남기는 버퍼
+# ③ 큰 커널 조명 평탄화 + Otsu 잉크 보존 스트레치
+BG_SIGMA_DIV = 14.0         # sigma = min(h, w) / 14 (큰 커널)
+BG_DILATE_SMALL = 9         # 1/6 축소 이미지 dilate 커널 (글자 무시)
+V3_INK_MIN_RATIO = 0.002    # 잉크 클래스 최소 면적 비율
+V3_INK_MAX_RATIO = 0.20     # 잉크 클래스 최대 면적 비율
+V3_STRETCH_LO_PCT = 2.0     # 잉크 클래스 저백분위 → 흑점
+V3_STRETCH_HI_PCT = 12.0    # 종이 클래스 저백분위 → 백점
+# ④ 약한 샤프닝
+UNSHARP_RADIUS = 2.0
+UNSHARP_PERCENT = 70
+UNSHARP_THRESHOLD = 2
 
 # P01-02-17: auto 순백화 레벨 스트레치 (soft knee)
 AUTO_HI_PCT = 92.0          # 백지점: 밝은 배경 백분위 (p90~p95 사이)
@@ -96,15 +133,26 @@ def _background_map(gray, radius):
 
 
 def _paper_metrics(arr, gray, bg):
-    """auto 판정용 면 지표 (결정론적)."""
+    """auto 판정용 면 지표 (결정론적 — 원본 휘도/채도 기준).
+
+    P01-02-18: v3 3중 게이트 지표 vivid_ratio / dark_ratio / dark60 추가.
+    color_ratio(chroma>=30)는 참고 지표로만 기록한다(판정에는 vivid_ratio 사용 —
+    색조 낀 본문은 통과시켜 v3_clean 대상으로 둔다).
+    """
     chroma = arr.max(axis=2) - arr.min(axis=2)
     color_ratio = float((chroma >= CHROMA_THRESHOLD).mean())
+    vivid_ratio = float((chroma >= VIVID_CHROMA).mean())
+    dark_ratio = float((gray < DARK_LUM).mean())
+    dark60 = float((gray < DARK60_LUM).mean())
     bright_ratio = float((gray >= BRIGHT_LUM).mean())
     bg_med = float(np.median(bg))
     bg_p95 = float(np.percentile(bg, 95))
     bg_p5 = float(np.percentile(bg, 5))
     return {
         'color_ratio': round(color_ratio, 4),
+        'vivid_ratio': round(vivid_ratio, 4),
+        'dark_ratio': round(dark_ratio, 4),
+        'dark60': round(dark60, 6),
         'bright_ratio': round(bright_ratio, 4),
         'bg_med': round(bg_med, 1),
         'illum_spread': round(bg_p95 - bg_p5, 1),
@@ -112,15 +160,25 @@ def _paper_metrics(arr, gray, bg):
 
 
 def _auto_enhance_action(m):
-    """auto 모드 판정: applied / skip_color / skip_uniform."""
-    if m['color_ratio'] >= COLOR_RATIO_SKIP:
-        return 'skip_color'
+    """auto 모드 3중 결정론적 게이트 판정 — 순서 고정(원본 지표 기준).
+
+      ① skip_uniform       : 이미 순백·균일한 최신 디지털/스캔본 → 원본 보존
+      ② skip_dark_or_photo : 어두운 면·반전 박스·사진 패널 → 원본 보존
+      ③ skip_color         : 진한 컬러(vivid_ratio >= 5%) 표지 → 원본 보존
+      ④ v3_clean           : 그 외 본문 면 → v3 클린 스캔 적용
+    """
     if m['bg_med'] >= BG_MED_SKIP and m['illum_spread'] <= ILLUM_SPREAD_SKIP:
         return 'skip_uniform'
     if (m['bright_ratio'] >= BRIGHT_RATIO_SKIP
             and m['illum_spread'] <= ILLUM_SPREAD_SKIP2):
         return 'skip_uniform'
-    return 'applied'
+    if (m['dark_ratio'] >= DARK_RATIO_SKIP
+            or m['dark60'] >= DARK60_RATIO_SKIP
+            or m['bg_med'] < BG_MED_DARK_SKIP):
+        return 'skip_dark_or_photo'
+    if m['vivid_ratio'] >= VIVID_RATIO_SKIP:
+        return 'skip_color'
+    return 'v3_clean'
 
 
 def _divide_by_background(arr, bg):
@@ -230,36 +288,327 @@ def _soft_white_stretch(arr, lum):
 
 
 # ---------------------------------------------------------------------------
+# P01-02-18: v3 클린 스캔 파이프라인 (순수 CPU 결정론적)
+#   게이트 통과(v3_clean) 면에만: ① 책상/여백 마스킹 → ② 중립 그레이스케일 →
+#   ③ 큰 커널 조명 평탄화 + Otsu 잉크 보존 스트레치 → ④ 약한 샤프닝
+# ---------------------------------------------------------------------------
+def _move_avg(a, win):
+    """1D 배열 → win 폭 중앙 정렬 이동평균 (양 끝 값 패딩)."""
+    a = np.asarray(a, dtype=np.float32)
+    if len(a) < win:
+        return a.astype(np.float32)
+    pad = win // 2
+    ap = np.concatenate([np.full(pad, a[0], dtype=np.float32), a,
+                         np.full(pad, a[-1], dtype=np.float32)])
+    k = np.ones(win, dtype=np.float32) / win
+    return np.convolve(ap, k, mode='valid').astype(np.float32)
+
+
+def _side_profile(gray, side, bbox):
+    """bbox 가장자리에서 바깥쪽(outward)으로의 표시 프로파일 (행/열 중앙값)."""
+    x0, y0, x1, y1 = [int(round(v)) for v in bbox]
+    h, w = gray.shape
+    x0 = max(0, min(w, x0))
+    x1 = max(0, min(w, x1))
+    y0 = max(0, min(h, y0))
+    y1 = max(0, min(h, y1))
+    if side == 'top':
+        return np.array([np.median(gray[y, x0:x1]) for y in range(y0 - 1, -1, -1)],
+                        dtype=np.float32)
+    if side == 'bottom':
+        return np.array([np.median(gray[y, x0:x1]) for y in range(y1, h)],
+                        dtype=np.float32)
+    if side == 'left':
+        return np.array([np.median(gray[y0:y1, x]) for x in range(x0 - 1, -1, -1)],
+                        dtype=np.float32)
+    return np.array([np.median(gray[y0:y1, x]) for x in range(x1, w)],
+                    dtype=np.float32)
+
+
+def find_desk_edge_index(prof):
+    """outward 프로파일에서 첫 지속 휘도 계단의 인덱스(0-based) 또는 None.
+
+    완만한 책상→종이 전이(20~40px)를 잡기 위해 후보 전후 DESK_EDGE_WINDOW 폭
+    평균을 비교하고, 바깥 플래토가 안쪽 종이와 EDGE_SUSTAIN 이상 차이날 때만
+    경계로 판정한다 (9px 이동평균으로 노이즈 완화).
+    """
+    n = len(prof)
+    w = DESK_EDGE_WINDOW
+    if n <= DESK_SEARCH_START + w + 8:
+        return None
+    p = _move_avg(prof, DESK_SMOOTH_WIN)
+    for i in range(DESK_SEARCH_START, n - w):
+        before = float(p[max(0, i - w):i].mean())
+        after = float(p[i:i + w].mean())
+        if abs(after - before) >= DESK_EDGE_STEP:
+            outer = float(p[i + w:].mean()) if i + w < n else after
+            if abs(outer - before) >= DESK_EDGE_SUSTAIN:
+                return i
+    return None
+
+
+def detect_desk_mask(gray, bbox):
+    """책상/어두운 여백 띠 검출 — 기존 120px 상한을 해제하고 bbox+20px 보호선까지.
+
+    반환: {side: {'mask_px', 'edge_idx', 'margin_px'}} — side=top/bottom/left/right.
+    mask_px는 이미지 가장자리부터 흰색(#FFFFFF)으로 마스킹할 깊이.
+    경계에서 DESK_BUFFER_PX(3px) 종이 쪽 버퍼를 남기고, 어떤 경우에도
+    BBox + SAFE_MARGIN_PX(20px) 보호선을 침범하지 않는다.
+    """
+    h, w = gray.shape
+    x0, y0, x1, y1 = [int(round(v)) for v in bbox]
+    margins = {'top': max(0, y0), 'bottom': max(0, h - y1),
+               'left': max(0, x0), 'right': max(0, w - x1)}
+    out = {}
+    for side in ('top', 'bottom', 'left', 'right'):
+        margin = margins[side]
+        prof = _side_profile(gray, side, bbox)
+        idx = find_desk_edge_index(prof)
+        if idx is None or margin <= SAFE_MARGIN_PX:
+            out[side] = {'mask_px': 0,
+                         'edge_idx': (int(idx) if idx is not None else None),
+                         'margin_px': int(margin)}
+            continue
+        # bbox 가장자리에서 경계까지 거리 + 종이 쪽 버퍼, 보호선 + 1px 하한
+        d_boundary = max(idx + 1 + DESK_BUFFER_PX, SAFE_MARGIN_PX + 1)
+        mask_px = margin - d_boundary
+        out[side] = {'mask_px': int(max(0, mask_px)), 'edge_idx': int(idx),
+                     'margin_px': int(margin)}
+    return out
+
+
+def apply_desk_mask(gray, mask_info):
+    """detect_desk_mask 결과대로 바깥 띠를 255(#FFFFFF)로 마스킹 (크기 불변)."""
+    out = gray.copy()
+    h, w = gray.shape
+    m = mask_info
+    if m['top']['mask_px'] > 0:
+        out[:m['top']['mask_px'], :] = 255.0
+    if m['bottom']['mask_px'] > 0:
+        out[h - m['bottom']['mask_px']:, :] = 255.0
+    if m['left']['mask_px'] > 0:
+        out[:, :m['left']['mask_px']] = 255.0
+    if m['right']['mask_px'] > 0:
+        out[:, w - m['right']['mask_px']:] = 255.0
+    return out
+
+
+def _protected_bounds(bounds, size, margin=SAFE_MARGIN_PX):
+    """bbox 외곽 + margin → 이미지 안으로 클리프한 보호선 (x0,y0,x1,y1)."""
+    if not bounds:
+        return None
+    w, h = size
+    x0, y0, x1, y1 = bounds
+    px0 = max(0, int(np.floor(x0)) - margin)
+    py0 = max(0, int(np.floor(y0)) - margin)
+    px1 = min(w, int(np.ceil(x1)) + margin)
+    py1 = min(h, int(np.ceil(y1)) + margin)
+    return (px0, py0, px1, py1)
+
+
+def _v3_estimate_bg(gray):
+    """큰 커널 상한 포락선 조명 맵: 1/6 축소 → dilate(9) → GaussianBlur → 업스케일.
+
+    cv2가 있으면 프로토타입과 동일 연산(INTER_AREA·타원 커널 9·BORDER_REFLECT·
+    INTER_CUBIC). 없으면 Pillow/NumPy 동등 대체(Box 축소·원형 최대 필터·
+    PIL GaussianBlur·BICUBIC). 반환: float32 (H, W), 40~255 클리프.
+    """
+    h, w = gray.shape
+    s = 1.0 / 6.0
+    sw, sh = max(8, int(round(w * s))), max(8, int(round(h * s)))
+    sigma_small = max(2.0, (min(h, w) / BG_SIGMA_DIV) * s)
+    if cv2 is not None:
+        small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                      (BG_DILATE_SMALL, BG_DILATE_SMALL))
+        dil = cv2.dilate(small, k)
+        blurred = cv2.GaussianBlur(dil, (0, 0), sigma_small,
+                                   borderType=cv2.BORDER_REFLECT)
+        bg = cv2.resize(blurred, (w, h), interpolation=cv2.INTER_CUBIC)
+    else:
+        im = Image.fromarray(np.clip(gray, 0, 255).astype(np.uint8), mode='L')
+        small = np.asarray(im.resize((sw, sh), Image.BOX), dtype=np.float32)
+        r = BG_DILATE_SMALL // 2
+        pad = np.pad(small, r, mode='edge')
+        dil = small.copy()
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                if dx * dx + dy * dy <= r * r:
+                    dil = np.maximum(
+                        dil, pad[r + dy:r + dy + sh, r + dx:r + dx + sw])
+        bimg = Image.fromarray(np.clip(dil, 0, 255).astype(np.uint8), mode='L')
+        bimg = bimg.filter(ImageFilter.GaussianBlur(radius=sigma_small))
+        blurred = np.asarray(bimg, dtype=np.float32)
+        im2 = Image.fromarray(np.clip(blurred, 0, 255).astype(np.uint8), mode='L')
+        bg = np.asarray(im2.resize((w, h), Image.BICUBIC), dtype=np.float32)
+    return np.clip(bg, BG_FLOOR, 255.0)
+
+
+def _v3_flatten_and_stretch(gray):
+    """③ 조명 평탄화(L/bg×255) + Otsu 잉크 분할 기반 smoothstep 스트레치.
+
+    Otsu로 잉크/종이를 이봉분리해 lo=p2(ink), hi=p12(paper) →
+    t=(flat-lo)/(hi-lo) 클리프 후 smoothstep 3t²-2t³ × 255.
+    잉크 면적이 0.2% 미만·20% 초과 또는 hi-lo<8이면 스트레치 생략.
+    반환: (float32 그레이스케일 0~255, info dict).
+    """
+    bg = _v3_estimate_bg(gray)
+    flat = np.clip(gray / np.maximum(bg, BG_FLOOR) * 255.0, 0.0, 255.0)
+    info = {}
+    u8 = np.clip(flat, 0, 255).astype(np.uint8)
+    thr = _otsu_threshold(u8)
+    ink = flat <= thr
+    ink_ratio = float(ink.mean())
+    info['otsu'] = int(thr)
+    info['ink_ratio'] = round(ink_ratio, 4)
+    if ink_ratio < V3_INK_MIN_RATIO or ink_ratio > V3_INK_MAX_RATIO:
+        info['stretch'] = 'skipped_ink_ratio'
+        return flat, info
+    lo = float(np.percentile(flat[ink], V3_STRETCH_LO_PCT))
+    paper = flat[~ink]
+    hi = float(np.percentile(paper, V3_STRETCH_HI_PCT))
+    if hi - lo < AUTO_MIN_RANGE:
+        info['stretch'] = 'skipped_range'
+        return flat, info
+    t = np.clip((flat - lo) / (hi - lo), 0.0, 1.0)
+    out = t * t * (3.0 - 2.0 * t) * 255.0
+    info.update({'stretch': 'applied', 'lo': round(lo, 1),
+                 'hi': round(hi, 1)})
+    return out.astype(np.float32), info
+
+
+def _v3_unsharp(gray_u8):
+    """④ 약한 샤프닝 — UnsharpMask(r=2.0, percent=70, threshold=2)."""
+    im = Image.fromarray(gray_u8, mode='L')
+    return np.asarray(im.filter(ImageFilter.UnsharpMask(
+        radius=UNSHARP_RADIUS, percent=UNSHARP_PERCENT,
+        threshold=UNSHARP_THRESHOLD)), dtype=np.uint8)
+
+
+def _v3_ink_stats(gray, bbox):
+    """텍스트 bbox(없으면 전체) 영역의 잉크/종이 휘도 통계.
+
+    Otsu 이봉분리로 잉크(<=thr)·종이(>thr)를 나눠
+    (ink p1, ink p50, paper p50) 반환. 클래스가 너무 작으면 영역 백분위로 대체.
+    """
+    if bbox is not None:
+        h, w = gray.shape
+        x0, y0, x1, y1 = [int(round(v)) for v in bbox]
+        x0 = max(0, min(w, x0))
+        x1 = max(0, min(w, x1))
+        y0 = max(0, min(h, y0))
+        y1 = max(0, min(h, y1))
+        region = gray[y0:y1, x0:x1]
+    else:
+        region = gray
+    if region.size < 100:
+        region = gray.ravel()
+    u8 = np.clip(region, 0, 255).astype(np.uint8)
+    thr = _otsu_threshold(u8)
+    ink = region[region <= thr]
+    paper = region[region > thr]
+    if ink.size < 50 or paper.size < 50:
+        return {'p1': round(float(np.percentile(region, 1)), 1),
+                'p50': round(float(np.percentile(region, 50)), 1),
+                'paper_p50': round(float(np.percentile(region, 99)), 1)}
+    return {'p1': round(float(np.percentile(ink, 1)), 1),
+            'p50': round(float(np.percentile(ink, 50)), 1),
+            'paper_p50': round(float(np.percentile(paper, 50)), 1)}
+
+
+# ---------------------------------------------------------------------------
 # 1. 흰종이 보정
 # ---------------------------------------------------------------------------
-def enhance_paper(img, mode='auto'):
-    """흰종이 보정 — 배경 조명 맵 추정 후 원본 ÷ 배경지도 × 255 정규화.
+def _skip_metrics(metrics, gray, bbox):
+    """스킵(원본 보존) 면의 지표 — 전/후 동일값으로 기록 (보고서 전/후 표용)."""
+    ink = _v3_ink_stats(gray, bbox)
+    metrics['bg_med_before'] = metrics['bg_med']
+    metrics['bg_med_after'] = metrics['bg_med']
+    metrics['ink_p1_before'] = ink['p1']
+    metrics['ink_p1_after'] = ink['p1']
+    metrics['ink_p50_before'] = ink['p50']
+    metrics['ink_p50_after'] = ink['p50']
+    metrics['white_frac_before'] = round(float((gray >= 250).mean()), 4)
+    metrics['white_frac_after'] = metrics['white_frac_before']
+    metrics['crop_px'] = {'top': 0, 'bottom': 0, 'left': 0, 'right': 0}
+    return metrics
+
+
+def _v3_clean_scan(img, arr, gray0, radius, bbox, desk_mask, mode, metrics):
+    """v3_clean 통과 면 처리: ① 책상 마스킹 → ② 중립 그레이 → ③ 평탄화·스트레치 → ④ 샤프닝.
+
+    게이트 지표는 호출자가 원본(arr/gray0) 기준으로 이미 계산해 metrics에 넣었다.
+    반환: (out_img RGB, info dict).
+    """
+    h, w = gray0.shape
+    metrics['bg_med_before'] = metrics['bg_med']
+    metrics['before'] = _lum_percentiles(gray0)
+    metrics['before']['bg_med'] = metrics['bg_med']
+    ink_b = _v3_ink_stats(gray0, bbox)
+    metrics['ink_p1_before'] = ink_b['p1']
+    metrics['ink_p50_before'] = ink_b['p50']
+    metrics['white_frac_before'] = round(float((gray0 >= 250).mean()), 4)
+
+    # ① 책상/여백 마스킹 — bbox+20px 하드 보호선 밖에서만, 120px 상한 해제
+    crop = {'top': 0, 'bottom': 0, 'left': 0, 'right': 0}
+    desk_detail = None
+    g1 = gray0
+    if desk_mask and bbox is not None:
+        mi = detect_desk_mask(gray0, bbox)
+        g1 = apply_desk_mask(gray0, mi)
+        crop = {side: int(mi[side]['mask_px'])
+                for side in ('top', 'bottom', 'left', 'right')}
+        desk_detail = mi
+
+    # ② 중립 그레이스케일 (g1이 이미 휘도 단일 채널) +
+    # ③ 큰 커널 조명 평탄화 + Otsu 잉크 보존 스트레치
+    g2, sinfo = _v3_flatten_and_stretch(g1)
+    # ④ 약한 샤프닝
+    u8 = np.clip(g2, 0, 255).astype(np.uint8)
+    u8 = _v3_unsharp(u8)
+    gray_out = u8.astype(np.float32)
+    out_img = Image.fromarray(u8, mode='L').convert('RGB')
+
+    ink_a = _v3_ink_stats(gray_out, bbox)
+    metrics['ink_p1_after'] = ink_a['p1']
+    metrics['ink_p50_after'] = ink_a['p50']
+    metrics['white_frac_after'] = round(float((gray_out >= 250).mean()), 4)
+    metrics['after'] = _lum_percentiles(gray_out)
+    bg_after = _background_map(gray_out, radius)
+    metrics['after']['bg_med'] = round(float(np.median(bg_after)), 1)
+    metrics['bg_med_after'] = metrics['after']['bg_med']
+    metrics['crop_px'] = crop
+    if desk_detail is not None:
+        metrics['desk_detail'] = desk_detail
+    metrics['stretch'] = sinfo
+    return out_img, {'mode': mode, 'action': 'v3_clean', 'metrics': metrics}
+
+
+def enhance_paper(img, mode='auto', bbox=None, desk_mask=True):
+    """흰종이 보정 — auto는 3중 게이트 후 v3 클린 스캔, strong은 강보정.
 
     인자:
-      img  : PIL.Image (RGB/L 어느 쪽이든 무관)
-      mode : 'off'   — 원본 무변경 (동일 객체 반환)
-             'auto'  — 자동 판정: 표지·컬러 사진 면 스킵, 균일 스캔 생략,
-                       오래된 촬영본 본문 면만 보정 적용
-             'strong' — 자동 판정 없는 명시적 강보정 (정규화 + 순백화 스트레치)
-
-    P01-02-17 v2: auto 에도 부드러운 순백화 레벨 스트레치(_soft_white_stretch)를
-    추가 — divide 결과 휘도 위에서 hi(백분위) 이상을 255로 수렴시켜 배경이
-    회색으로 남지 않게 함. strong 은 기존 _strong_whiten(p1~p99→0~255) 유지
-    (auto 보다 약하지 않은 더 강한 백화).
-
-    P01-02-17-01: before/after 메트릭 정정 —
-      - before = 원본(divide 전) 휘도 백분위 + 원본 배경 조명맵 중앙값
-      - after  = 최종 결과 휘도 백분위 + 최종 결과 배경 중앙값(재계산)
-      (구현은 before=divide후, bg_med=전후 동일값이라 '전/후' 표가 아님)
+      img       : PIL.Image (RGB/L 어느 쪽이든 무관)
+      mode      : 'off'   — 원본 무변경 (동일 객체 반환)
+                  'auto'  — 3중 결정론적 게이트(원본 지표) 후
+                              skip_uniform / skip_dark_or_photo / skip_color → 원본 보존,
+                              v3_clean → v3 클린 스캔 적용
+                  'strong' — 자동 판정 없는 명시적 강보정 (divide + p1~p99 정규화)
+      bbox      : (x0, y0, x1, y1) 이미지 픽스 좌표 텍스트 외곽 — v3 책상 마스킹의
+                  BBox+20px 하드 보호선·잉크 지표 측정 범위. None이면 책상 마스킹 생략.
+      desk_mask : v3_clean ① 책상/여백 마스킹 적용 여부 (postprocess_page_image가
+                  --trim-shadow auto일 때 True로 전달).
 
     반환: (out_img, info)
-      out_img : PIL.Image (off면 입력과 동일 객체)
+      out_img : PIL.Image (off·스킵이면 입력과 동일 객체)
       info    : {'mode', 'action', 'metrics'}
-                action: 'applied' | 'skip_color' | 'skip_uniform' | 'off'
-                metrics: 판정 지표 + (적용 시) 'before'/'after' 밝기 지표
-                  {'p50','p90','p95','p99','bg_med'} — before.bg_med는 원본
-                  배경 조명맵 중앙값, after.bg_med는 최종 결과 배경 중앙값.
-                  skip이면 'after' 없음.
+                action: 'off' | 'skip_uniform' | 'skip_dark_or_photo' | 'skip_color'
+                        | 'v3_clean' | 'applied'(strong 레거시)
+                metrics: 게이트 지표(color_ratio·vivid_ratio·dark_ratio·dark60·
+                  bright_ratio·bg_med·illum_spread) + bg_med_before/after·
+                  ink_p1_before/after·ink_p50_before/after·white_frac_before/after·
+                  crop_px + (v3_clean·strong) 'before'/'after' 밝기 백분위.
+                  스킵이면 'before'/'after' 없음 (기존 호환).
     """
     if mode not in ENHANCE_MODES:
         raise ValueError(f'enhance_paper mode 오류: {mode!r} (허용: {ENHANCE_MODES})')
@@ -276,14 +625,21 @@ def enhance_paper(img, mode='auto'):
 
     if mode == 'auto':
         action = _auto_enhance_action(metrics)
-        if action != 'applied':
+        if action != 'v3_clean':
+            _skip_metrics(metrics, gray, bbox)
             return img, {'mode': mode, 'action': action, 'metrics': metrics}
-    else:  # strong
-        action = 'applied'
+        return _v3_clean_scan(img, arr, gray, radius, bbox, desk_mask,
+                              mode, metrics)
+    action = 'applied'  # strong
 
-    # P01-02-17-01: before = 원본(divide 전) 휘도 + 원본 배경 조명맵 중앙값
+    # strong: before = 원본(divide 전) 휘도 + 원본 배경 조명맵 중앙값
     metrics['before'] = _lum_percentiles(gray)
     metrics['before']['bg_med'] = metrics['bg_med']
+    metrics['bg_med_before'] = metrics['bg_med']
+    ink_b = _v3_ink_stats(gray, bbox)
+    metrics['ink_p1_before'] = ink_b['p1']
+    metrics['ink_p50_before'] = ink_b['p50']
+    metrics['white_frac_before'] = round(float((gray >= 250).mean()), 4)
 
     out = _divide_by_background(arr, bg)
     # divide 결과 클리프 — 255 초과 채널은 최종 출력에서도 clip되므로
@@ -291,18 +647,17 @@ def enhance_paper(img, mode='auto'):
     # 채널 clip로 인한 배경 휘도 손실(p92 기준 미달)을 방지한다.
     out = np.clip(out, 0.0, 255.0)
     lum = _gray_of(out)
-    if mode == 'strong':
-        out = _strong_whiten(out)
-    else:  # auto: 순백화 레벨 스트레치 (생략 조건이면 divide 결과 유지)
-        stretched, sinfo = _soft_white_stretch(out, lum)
-        if stretched is not None:
-            out = stretched
-            metrics['stretch'] = sinfo
+    out = _strong_whiten(out)
     lum2 = _gray_of(out)
-    # P01-02-17-01: after = 최종 결과 휘도 + 최종 결과 배경 중앙값(재계산)
+    # after = 최종 결과 휘도 + 최종 결과 배경 중앙값(재계산)
     metrics['after'] = _lum_percentiles(lum2)
     bg_after = _background_map(lum2, radius)
     metrics['after']['bg_med'] = round(float(np.median(bg_after)), 1)
+    metrics['bg_med_after'] = metrics['after']['bg_med']
+    metrics['ink_p1_after'] = metrics['ink_p1_before']
+    metrics['ink_p50_after'] = metrics['ink_p50_before']
+    metrics['white_frac_after'] = round(float((lum2 >= 250).mean()), 4)
+    metrics['crop_px'] = {'top': 0, 'bottom': 0, 'left': 0, 'right': 0}
     out_img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode='RGB')
     return out_img, {'mode': mode, 'action': action, 'metrics': metrics}
 
@@ -482,20 +837,34 @@ def mask_border_shadow(img, bbox_bounds, mode='auto'):
                      'ref_lum': round(ref_lum, 1)}
 
 
-def postprocess_page_image(pil, bounds, enhance='off', trim='off'):
-    """면 이미지 후처리 공용 파이프라인 — trim → enhance 순서 (P01-02-17 v2).
+def _skip_trim_info(trim_mode, bounds, size):
+    return {'mode': trim_mode, 'action': 'no_shadow',
+            'sides': {'top': 0, 'bottom': 0, 'left': 0, 'right': 0},
+            'protected': _protected_bounds(bounds, size),
+            'ref_lum': None}
 
-    순서 근거: 원본 휘도에서 mask_border_shadow로 그림자/검은 띠를 먼저
-    검출·#FFFFFF 마스킹한 뒤, 그 결과에 enhance_paper를 적용한다.
-    (조명 평탄화로 그림자가 옅어지기 전에 검출 — 1차 프로토타입의
-    enhance → trim 순서 버그 수정)
+
+def postprocess_page_image(pil, bounds, enhance='off', trim='off'):
+    """면 이미지 후처리 공용 파이프라인.
+
+    enhance='auto' (P01-02-18 v3):
+      게이트 판정은 항상 원본 휘도/채도에서 1회 수행한다 (마스킹 전 원본 지표).
+        · skip_uniform / skip_dark_or_photo / skip_color → 원본 보존(마스킹 없음)
+        · v3_clean → ① 책상/여백 마스킹(trim='auto'일 때; bbox+20px 보호선,
+          120px 상한 해제) → ② 중립 그레이 → ③ 조명 평탄화·Otsu 잉크 보존
+          스트레치 → ④ 약한 샤프닝
+      tinfo는 v3 ① 책상 마스킹 결과(crop px)를 그대로 담아 보고서 통계와 호환된다.
+
+    enhance='off'|'strong' (P01-02-17 v2 레거시):
+      mask_border_shadow(trim) → enhance_paper(strong) 순서 유지.
 
     인자:
       pil     : PIL.Image (원본 면)
       bounds  : (min_x, min_y, max_x, max_y) 이미지 픽스 좌표계 텍스트 외곽
-                (그림자 마스킹 BBox+20px 보호선용). None이면 보호선 없음.
+                (BBox+20px 하드 보호선·잉크 지표 범위). None이면 책상 마스킹 없음.
       enhance : 'off'|'auto'|'strong' — enhance_paper 모드
-      trim    : 'off'|'auto' — mask_border_shadow 모드
+      trim    : 'off'|'auto' — auto에서는 v3 책상 마스킹 스위치, 그 외는
+                mask_border_shadow 모드
 
     반환: (out_img, einfo, tinfo)
       einfo/tinfo: 각 함수의 info dict (off면 해당 모드 off info).
@@ -510,11 +879,26 @@ def postprocess_page_image(pil, bounds, enhance='off', trim='off'):
             {'mode': 'off', 'action': 'off',
              'sides': {'top': 0, 'bottom': 0, 'left': 0, 'right': 0},
              'protected': None, 'ref_lum': None}
+    if enhance == 'auto':
+        pil, einfo = enhance_paper(pil, 'auto', bbox=bounds,
+                                   desk_mask=(trim == 'auto'))
+        if einfo['action'] == 'v3_clean':
+            crop = einfo['metrics'].get('crop_px',
+                                        {'top': 0, 'bottom': 0, 'left': 0,
+                                         'right': 0})
+            tinfo = {'mode': trim,
+                     'action': ('applied' if any(crop.values())
+                                else 'no_shadow'),
+                     'sides': dict(crop),
+                     'protected': _protected_bounds(bounds, pil.size),
+                     'ref_lum': None}
+        else:
+            # 스킵 판정 면은 원본 보존 — 그림자 마스킹도 적용하지 않는다.
+            tinfo = _skip_trim_info(trim, bounds, pil.size)
+        return pil, einfo, tinfo
     # 1) trim 먼저 — 원본 휘도에서 그림자 검출 (enhance='off'이면 무변경 통과)
     pil, tinfo = mask_border_shadow(pil, bounds, trim)
-    # 2) enhance 나중 — 마스킹된 결과에 흰종이 보정.
-    #    auto 판정 skip(skip_color/skip_uniform)이면 enhance는 무변경 —
-    #    trim 마스킹 결과는 보존된다 (enhance_paper가 입력 객체 반환).
+    # 2) enhance 나중 — strong 강보정
     pil, einfo = enhance_paper(pil, enhance)
     return pil, einfo, tinfo
 
